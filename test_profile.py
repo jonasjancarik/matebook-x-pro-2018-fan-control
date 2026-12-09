@@ -1,0 +1,52 @@
+import json
+import tempfile
+import unittest
+from types import SimpleNamespace
+from pathlib import Path
+from unittest.mock import patch
+import mbxp_fan_quiet as profile
+
+class QuietProfileChecks(unittest.TestCase):
+    def test_busy_debugger_retries_without_losing_hex_arguments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            replies=[SimpleNamespace(returncode=1,stdout='',stderr='open: Device or resource busy'),SimpleNamespace(returncode=0,stdout='[Integer] = 0000000000000080',stderr='')]
+            with patch.object(profile.fan,'ROOT',Path(directory)), patch.object(profile.fan.subprocess,'run',side_effect=replies) as run, patch.object(profile.fan.time,'sleep'):
+                self.assertEqual(profile.fan.acpi('RRAM',0x03e8),128)
+                self.assertEqual(run.call_count,2)
+                self.assertIn('0x3E8',run.call_args.args[0][-1])
+
+    def test_non_busy_write_error_is_not_repeated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(profile.fan,'ROOT',Path(directory)), patch.object(profile.fan.subprocess,'run',return_value=SimpleNamespace(returncode=1,stdout='',stderr='other error')) as run:
+                with self.assertRaisesRegex(RuntimeError,'other error'):
+                    profile.fan.acpi('WRAM',0x052e,12)
+                self.assertEqual(run.call_count,1)
+
+    def test_hot_board_raises_speed_even_with_cool_cpu(self):
+        self.assertEqual(profile.target_for(55, 63), 5000)
+        self.assertEqual(profile.target_for(55, 60), 4200)
+        self.assertEqual(profile.target_for(55, 56), 3500)
+        self.assertEqual(profile.target_for(55, 50), 3000)
+
+    def test_higher_cpu_load_raises_speed(self):
+        self.assertEqual(profile.target_for(64, 50), 3500)
+        self.assertEqual(profile.target_for(71, 50), 4200)
+        self.assertEqual(profile.target_for(76, 50), 5000)
+
+    def test_cleanup_only_restores_owned_permanent_control(self):
+        for state in [None, {'kind':'timed','restored':False}, {'kind':'permanent','restored':True}]:
+            with patch.object(profile.fan, 'load_state', return_value=state), patch.object(profile.fan, 'restore') as restore:
+                profile.restore_active()
+                restore.assert_not_called()
+        with patch.object(profile.fan, 'load_state', return_value={'id':'test','kind':'permanent','restored':False}), patch.object(profile.fan, 'restore') as restore:
+            profile.restore_active('test cleanup')
+            restore.assert_called_once_with('test','test cleanup')
+
+    def test_missing_sensor_exits_through_restore(self):
+        with patch.object(profile.fan,'check_machine'), patch.object(profile,'restore_active') as restore, patch.object(profile,'notify'), patch.object(profile,'live'), patch.object(profile.fan,'snapshot',side_effect=RuntimeError('sensor missing')), patch.object(profile.signal,'signal'):
+            with self.assertRaisesRegex(RuntimeError,'sensor missing'):
+                profile.run()
+            self.assertEqual(restore.call_count,2)
+            self.assertEqual(restore.call_args.args,())
+
+if __name__=='__main__':unittest.main()

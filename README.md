@@ -1,0 +1,128 @@
+# Huawei MateBook X Pro 2018 fan control for Linux
+
+Experimental fan control for the **2018 Huawei MateBook X Pro, MACH-WX9, BIOS 1.37**. It writes to embedded controller (EC) memory through the Linux ACPI debugger, using a reverse-engineered RPM-control mode. No BIOS flashing or additional kernel module is required.
+
+Verified on one i7-8550U machine running Ubuntu with kernel 6.8.0-151-generic. The hardware guard intentionally rejects other models and BIOS versions. CLI messages are currently in Czech.
+
+**This changes the laptop's cooling.** The thermal guards and recovery mechanisms are software protections. They cannot recover from a completely frozen kernel or an unresponsive embedded controller. Long-term stability and acoustic noise levels have not been established.
+
+## What works
+
+- Request a fixed fan speed for a limited time.
+- Run a persistent quiet profile that adjusts the requested RPM with temperature.
+- Attempt to restore firmware control after timeout, a thermal event, process exit or watchdog termination.
+- Inspect actual RPM, temperature readings, active control and service logs.
+
+This software does not undervolt the CPU or change its performance or power limits. A loaded machine may still need its original fan speed. The quiet profile waits for suitable temperatures instead of holding a low fan speed while the machine overheats.
+
+## Requirements
+
+- Exact model and BIOS above; Python 3 and systemd.
+- Root access to `/sys/kernel/debug/acpi/acpidbg`.
+- A kernel built with `CONFIG_ACPI_DEBUGGER=y` and `CONFIG_ACPI_DEBUGGER_USER=y`, with debugfs mounted.
+- The matching kernel's `acpidbg` userspace tool and `timeout`.
+
+On the tested Ubuntu installation, `/usr/bin/acpidbg` belongs to `linux-tools-common` and the actual debugger belongs to `linux-tools-$(uname -r)`. Check availability for your installed kernel before installing packages. If debugfs is not mounted, check your distribution's configuration; the installer does not change it.
+
+Secure Boot / lockdown compatibility has not been tested. Hardware verification used a kernel reporting lockdown mode `none`.
+
+## Install
+
+Read the code before granting it root access. Clone this repository, then run:
+
+```sh
+sudo ./install.sh --check
+sudo ./install.sh
+sudo mbxp-fan status
+```
+
+Installation alone starts no new fan mode. Existing active sessions must first be stopped with `sudo mbxp-fan auto`. When updating, the installer backs up existing scripts under `/usr/local/lib/mbxp-fan/backups/`.
+
+### Persistent quiet profile
+
+```sh
+sudo mbxp-fan permanent
+sudo mbxp-fan status
+sudo mbxp-fan logs
+```
+
+The profile is enabled for subsequent boots and runs independently of the terminal. Disable it, including boot startup, and return to firmware control with:
+
+```sh
+sudo mbxp-fan auto
+```
+
+The profile averages the latest eight CPU readings and considers the hottest available SEN/PCH board reading. At the higher levels, either temperature can raise the requested speed; the highest applicable level wins.
+
+| CPU average / board temperature | Requested minimum |
+| --- | --- |
+| CPU below 64°C **and** board below 56°C | 3,000 RPM |
+| CPU at least 64°C **or** board at least 56°C | 3,500 RPM |
+| CPU at least 71°C **or** board at least 59°C | 4,200 RPM |
+| CPU at least 76°C **or** board at least 62°C | 5,000 RPM |
+
+It increases the target immediately and waits at least 20 seconds before decreasing it. At instantaneous CPU temperature ≥80°C, board temperature ≥65°C, RPM below 2,400, invalid sensor data or an unexpected control change, it restores firmware control. It can resume after 30 seconds with CPU average below 70°C and board temperature below 60°C, provided instantaneous CPU temperature is below 75°C. It does not take over when firmware is already running the fan more quietly.
+
+Systemd monitors the controller with a 20-second watchdog. `ExecStopPost` restores firmware control after termination; failed controllers are retried after 20 seconds. This watchdog covers the controller process, not a frozen operating system.
+
+### Timed fixed-speed mode
+
+First disable the persistent profile if it is running:
+
+```sh
+sudo mbxp-fan auto
+sudo mbxp-fan quiet --rpm 3000 --minutes 15
+```
+
+Accepted ranges are 3,000–6,000 RPM and 1–120 minutes. `sudo mbxp-fan quiet --rpm 3000 --minutes 15 --dry-run` performs read-only preflight. Startup is refused at CPU temperature ≥75°C, board temperature ≥60°C or initial RPM below 2,800. The running thermal limits are the same as above. A separate host timer provides an additional restore attempt after the requested duration plus 15 seconds.
+
+## Stop using the tool
+
+Run `sudo mbxp-fan auto` before removing any installed files. This disables the persistent profile and restores firmware control, while retaining the installed scripts and backups. Installed paths are `/usr/local/bin/mbxp-fan`, `/usr/local/lib/mbxp-fan/` and `/etc/systemd/system/mbxp-fan-quiet.service`. Keep the library and any backups until restoration has been confirmed.
+
+## Reverse-engineering notes
+
+The standard ACPI fan-set method `_FSL` is empty in the examined firmware. A legacy `SFNV` method did not change the measured fan speed. The working path was identified in the EC image distributed with BIOS 1.37, whose header contains `ITE EC-V14.4`.
+
+| EC address | Observed purpose |
+| --- | --- |
+| `0x03E8` | Control flags: bit 1 selects manual RPM control; bit 5 requests a new target |
+| `0x052E–0x052F` | Requested RPM, high byte first |
+| `0x052C–0x052D` | Active target copied by the EC |
+| `0x0530–0x0531` | Measured RPM |
+| `0x1804` | Actual PWM duty register |
+| `0x0532` | Derived duty percentage, not a control command |
+| `0x0FC6–0x0FC7` | Current firmware-selected RPM target |
+
+The implementation invokes `\_SB.PCI0.LPCB.EC0.RRAM` and `WRAM` through `acpidbg`. Numeric arguments use an explicit `0x` prefix. Restoring the original `0x80` mode with bit 5 set makes the EC reload its current firmware target; the original manual input bytes are restored separately.
+
+The EC fan-control routine was located at image offset `0x93F4`. BIOS or EC updates can change these details. Do not bypass the hardware guard merely because another machine exposes methods with the same names.
+
+## Verification and limits
+
+Hardware checks on December 9–10, 2026 included:
+
+- A request for 3,000 RPM produced approximately 2,917–3,062 RPM after settling, from an initial speed around 5,200 RPM.
+- Timed expiration and forced controller termination restored firmware control.
+- The persistent profile accepted a 3,500 RPM target.
+- Deliberately suspending the verified controller process with SIGSTOP triggered the systemd watchdog; firmware control returned and the service restarted.
+- `auto` disabled the persistent profile and its boot startup; `permanent` enabled it again.
+
+Some lifecycle checks used a temporary CPU performance cap to keep thermal conditions controlled. That cap is not part of this software. The first direct RPM test also ran with stock CPU limits and fell back to firmware control during a temperature spike. Boot enablement was checked through systemd; an additional reboot after installation was not performed. High load, suspend/resume and long-term operation need further validation.
+
+Six unit checks cover target selection, cleanup ownership, sensor failure and debugger contention:
+
+```sh
+python3 -m unittest discover -v
+```
+
+The implementation and remote hardware checks were performed by a coding agent under the repository owner's direction. These results should not be read as broad hardware compatibility or long-term stability guarantees.
+
+## References
+
+- [BIOS archive used for offline analysis](https://github.com/hboyd2003/Matebook-X-Pro-2018)
+- [8051 disassembler used during analysis](https://github.com/OlekMazur/disasm51)
+- [NBFC-Linux firmware-analysis guidance](https://nbfc-linux.github.io/creating-config/)
+- [Brad's Hacks: MateBook X Pro thermal modifications](https://bradshacks.com/matebook-x-pro-throttling/)
+
+No firmware images or third-party analysis tools are distributed in this repository. License: [MIT](LICENSE).

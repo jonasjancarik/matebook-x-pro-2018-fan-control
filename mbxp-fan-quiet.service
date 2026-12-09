@@ -1,0 +1,22 @@
+[Unit]
+Description=Quiet fan profile for Huawei MateBook X Pro 2018
+After=systemd-modules-load.service sys-kernel-debug.mount
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStartPre=/usr/bin/python3 /usr/local/lib/mbxp-fan/mbxp_fan_quiet.py --restore
+ExecStart=/usr/bin/python3 /usr/local/lib/mbxp-fan/mbxp_fan_quiet.py
+ExecStopPost=/usr/bin/python3 /usr/local/lib/mbxp-fan/mbxp_fan_quiet.py --restore
+WatchdogSec=20
+WatchdogSignal=SIGKILL
+TimeoutStartSec=30
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=20
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
