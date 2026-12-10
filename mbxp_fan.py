@@ -62,13 +62,14 @@ def acpi(method, *args):
         text = 'evaluate ' + ACPI + method + ''.join(' 0x%X' % n for n in args)
         for attempt in range(4):
             p = subprocess.run(['/usr/bin/timeout', '4', '/usr/bin/acpidbg', '-b', text], capture_output=True, text=True, timeout=6)
-            if 'Device or resource busy' in p.stderr and attempt < 3:
+            empty_read = method == 'RRAM' and p.returncode in (0, 1) and not p.stdout.strip() and not p.stderr.strip()
+            if ('Device or resource busy' in p.stderr or empty_read) and attempt < 3:
                 time.sleep(0.1 * (attempt + 1))
                 continue
             break
         match = re.search(r'\[Integer\]\s*=\s*([0-9A-Fa-f]+)', p.stdout)
         if p.returncode or not match:
-            detail = (p.stderr or p.stdout).strip()[-300:]
+            detail = (p.stderr or p.stdout).strip()[-300:] or f'no response (exit {p.returncode})'
             raise RuntimeError('ACPI command failed: ' + method + ': ' + detail)
         value = int(match.group(1), 16)
         if value == 0xffffffffffffffff:
@@ -161,7 +162,12 @@ def restore(session, reason='restoration'):
             raise RuntimeError('Could not confirm that firmware fan control was restored.')
         state.update(restored=True, reason=reason, finished=time.time())
         save_state(state)
-        log('automatic-restored', reason=reason, flags=flags, target_rpm=word(0x052c), firmware_target_rpm=word(0x0fc6), **snapshot())
+        details = {}
+        try:
+            details = {'target_rpm': word(0x052c), 'firmware_target_rpm': word(0x0fc6), **snapshot()}
+        except Exception as exc:
+            log('restore-telemetry-unavailable', error=str(exc))
+        log('automatic-restored', reason=reason, flags=flags, **details)
         subprocess.run(['systemctl', 'stop', state['timer'] + '.timer'], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 

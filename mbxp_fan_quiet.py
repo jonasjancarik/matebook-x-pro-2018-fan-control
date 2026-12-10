@@ -43,22 +43,45 @@ def restore_active(reason='persistent profile stopped'):
 
 
 def target_for(cpu, board):
-    if cpu >= 76 or board >= 62:
+    if cpu >= 79 or board >= 63:
         return 5000
-    if cpu >= 71 or board >= 59:
+    if cpu >= 76 or board >= 61:
         return 4200
-    if cpu >= 64 or board >= 56:
+    if cpu >= 72 or board >= 58:
         return 3500
     return 3000
+
+
+class TargetDelay:
+    """Require a persistent request before changing speed."""
+    def __init__(self):
+        self.candidate = None
+        self.since = None
+
+    def select(self, desired, current, now, urgent=False):
+        if desired == current:
+            self.candidate = self.since = None
+            return current
+        if urgent and desired > current:
+            self.candidate = self.since = None
+            return desired
+        if desired != self.candidate:
+            self.candidate, self.since = desired, now
+        delay = 10 if desired > current else 20
+        if now - self.since >= delay:
+            self.candidate = self.since = None
+            return desired
+        return current
 
 
 def run():
     fan.check_machine()
     restore_active('restoration before startup')
-    history = collections.deque(maxlen=8)
+    history = collections.deque(maxlen=30)
+    board_history = collections.deque(maxlen=10)
+    target_delay = TargetDelay()
     session = None
     target = None
-    last_change = 0
     cool_since = None
     tick = 0
     def interrupted(signum, frame):
@@ -73,7 +96,11 @@ def run():
             cpu = temps['x86_pkg_temp']
             board = max(value for name, value in temps.items() if name.startswith('SEN') or name == 'pch_skylake')
             history.append(cpu)
+            board_history.append(board)
             filtered_cpu = statistics.mean(history)
+            filtered_board = statistics.mean(board_history)
+            data['averaged_cpu_c'] = filtered_cpu
+            data['averaged_board_c'] = filtered_board
             flags = fan.read(0x03e8) if tick % 5 == 0 else None
             if session:
                 why = fan.unsafe(data)
@@ -86,14 +113,19 @@ def run():
                     target = None
                     cool_since = None
                     history.clear()
+                    board_history.clear()
+                    target_delay = TargetDelay()
                     live('firmware control; waiting for temperatures to fall', data)
                 else:
-                    desired = target_for(filtered_cpu, board)
-                    # Increase promptly; allow at least 20 seconds before a decrease.
-                    if desired > target or (desired < target and time.monotonic() - last_change >= 20):
-                        fan.set_target(desired)
-                        target = desired
-                        last_change = time.monotonic()
+                    desired = target_for(filtered_cpu, filtered_board)
+                    if board >= 63:
+                        desired = 5000
+                    selected = target_delay.select(
+                        desired, target, time.monotonic(),
+                        urgent=filtered_cpu >= 78 or board >= 63)
+                    if selected != target:
+                        fan.set_target(selected)
+                        target = selected
                         state = fan.load_state()
                         state['rpm'] = target
                         fan.save_state(state)
@@ -101,7 +133,7 @@ def run():
                     live('quiet profile', data, target)
             else:
                 # Leave already quieter firmware operation alone. Resume after 30 cool seconds.
-                cool = filtered_cpu < 70 and board < 60 and data['rpm'] >= 3000
+                cool = filtered_cpu < 72 and board < 62 and data['rpm'] >= 3000
                 if flags is not None and flags & 3:
                     raise RuntimeError('Another manual mode took control of the fan.')
                 if not cool:
@@ -113,11 +145,11 @@ def run():
                     if baseline != 0x80:
                         raise RuntimeError('Unexpected initial control mode: ' + hex(baseline))
                     session = uuid.uuid4().hex[:12]
-                    target = target_for(filtered_cpu, board)
+                    target = target_for(filtered_cpu, filtered_board)
                     state = {'id': session, 'kind': 'permanent', 'flags': baseline, 'manual_hi': fan.read(0x052e), 'manual_lo': fan.read(0x052f), 'rpm': target, 'unit': UNIT, 'timer': UNIT + '-no-expiry', 'restored': False}
                     fan.save_state(state)
                     fan.set_target(target)
-                    last_change = time.monotonic()
+                    target_delay = TargetDelay()
                     fan.log('permanent-started', target_rpm=target, **data)
                     live('quiet profile', data, target)
                 else:

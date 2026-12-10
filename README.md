@@ -63,18 +63,18 @@ The profile is enabled for subsequent boots and runs independently of the termin
 sudo mbxp-fan auto
 ```
 
-The profile averages the latest eight CPU readings and considers the hottest available SEN/PCH board reading. At the higher levels, either temperature can raise the requested speed; the highest applicable level wins.
+The profile averages the latest 30 CPU readings and averages the last 10 readings of the hottest available SEN/PCH board sensor. At the higher levels, either temperature can raise the requested speed; the highest applicable level wins.
 
 | CPU average / board temperature | Requested minimum |
 | --- | --- |
-| CPU below 64°C **and** board below 56°C | 3,000 RPM |
-| CPU at least 64°C **or** board at least 56°C | 3,500 RPM |
-| CPU at least 71°C **or** board at least 59°C | 4,200 RPM |
-| CPU at least 76°C **or** board at least 62°C | 5,000 RPM |
+| CPU below 72°C **and** board below 58°C | 3,000 RPM |
+| CPU at least 72°C **or** board at least 58°C | 3,500 RPM |
+| CPU at least 76°C **or** board at least 61°C | 4,200 RPM |
+| CPU at least 79°C **or** board at least 63°C | 5,000 RPM |
 
-It increases the target immediately and waits at least 20 seconds before decreasing it. At instantaneous CPU temperature ≥80°C, board temperature ≥65°C, RPM below 2,400, invalid sensor data or an unexpected control change, it restores firmware control. It can resume after 30 seconds with CPU average below 70°C and board temperature below 60°C, provided instantaneous CPU temperature is below 75°C. It leaves firmware in control when the fan is already running below 3,000 RPM.
+A higher request must persist for 10 seconds before speed increases; a lower request must persist for 20 seconds before speed decreases. A CPU average of at least 78°C bypasses the increase delay. An instantaneous board reading of at least 63°C requests 5,000 RPM immediately. At instantaneous CPU temperature ≥80°C, board temperature ≥65°C, RPM below 2,400, invalid sensor data or an unexpected control change, it restores firmware control. It can resume after 30 seconds with CPU average below 72°C and instantaneous board temperature below 62°C, provided instantaneous CPU temperature is below 75°C. It leaves firmware in control when the fan is already running below 3,000 RPM.
 
-Systemd monitors the controller with a 20-second watchdog. `ExecStopPost` restores firmware control after termination; failed controllers are retried after 20 seconds. This watchdog covers the controller process, not a frozen operating system.
+Systemd monitors the controller with a 20-second watchdog. `ExecStopPost` restores firmware control after termination; failed controllers are retried after 30 seconds. Transient errors cannot permanently exhaust a start-rate limit. Empty EC read responses are retried a bounded number of times; ambiguous writes are not blindly repeated. Optional telemetry errors after confirmed restoration do not invalidate that restoration. This watchdog covers the controller process, not a frozen operating system.
 
 ### Timed fixed-speed mode
 
@@ -121,7 +121,7 @@ Hardware checks on December 9–10, 2026 included:
 
 Some lifecycle checks used a temporary CPU performance cap to keep thermal conditions controlled. That cap is not part of this software. The first direct RPM test also ran with stock CPU limits and fell back to firmware control during a temperature spike. Boot enablement was checked through systemd; an additional reboot after installation was not performed. High load, suspend/resume and long-term operation need further validation.
 
-Seven unit checks cover hardware opt-in, target selection, cleanup ownership, sensor failure and debugger contention:
+Ten unit checks cover hardware opt-in, target selection and delays, cleanup ownership, sensor failure, empty reads, restoration telemetry and debugger contention:
 
 ```sh
 python3 -m unittest discover -v
