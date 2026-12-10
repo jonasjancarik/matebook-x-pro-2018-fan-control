@@ -23,21 +23,6 @@ class QuietProfileChecks(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     profile.fan.check_hardware('DIFFERENT', '2.0')
 
-    def test_busy_debugger_retries_without_losing_hex_arguments(self):
-        with tempfile.TemporaryDirectory() as directory:
-            replies=[SimpleNamespace(returncode=1,stdout='',stderr='open: Device or resource busy'),SimpleNamespace(returncode=0,stdout='[Integer] = 0000000000000080',stderr='')]
-            with patch.object(profile.fan,'ROOT',Path(directory)), patch.object(profile.fan.subprocess,'run',side_effect=replies) as run, patch.object(profile.fan.time,'sleep'):
-                self.assertEqual(profile.fan.acpi('RRAM',0x03e8),128)
-                self.assertEqual(run.call_count,2)
-                self.assertIn('0x3E8',run.call_args.args[0][-1])
-
-    def test_non_busy_write_error_is_not_repeated(self):
-        with tempfile.TemporaryDirectory() as directory:
-            with patch.object(profile.fan,'ROOT',Path(directory)), patch.object(profile.fan.subprocess,'run',return_value=SimpleNamespace(returncode=1,stdout='',stderr='other error')) as run:
-                with self.assertRaisesRegex(RuntimeError,'other error'):
-                    profile.fan.acpi('WRAM',0x052e,12)
-                self.assertEqual(run.call_count,1)
-
     def test_brief_load_spike_keeps_low_speed(self):
         delay = profile.TargetDelay()
         self.assertEqual(delay.select(4200, 3000, 0), 3000)
@@ -48,18 +33,6 @@ class QuietProfileChecks(unittest.TestCase):
         self.assertEqual(delay.select(3000, 4200, 22), 4200)
         self.assertEqual(delay.select(3000, 4200, 42), 3000)
         self.assertEqual(delay.select(5000, 3000, 43, urgent=True), 5000)
-
-    def test_empty_read_retries_but_ambiguous_write_does_not(self):
-        with tempfile.TemporaryDirectory() as directory:
-            blank = SimpleNamespace(returncode=0, stdout='', stderr='')
-            good = SimpleNamespace(returncode=0, stdout='[Integer] = 0000000000000080', stderr='')
-            with patch.object(profile.fan, 'ROOT', Path(directory)), patch.object(profile.fan.subprocess, 'run', side_effect=[blank, good]) as run, patch.object(profile.fan.time, 'sleep'):
-                self.assertEqual(profile.fan.read(0x03e8), 128)
-                self.assertEqual(run.call_count, 2)
-            with patch.object(profile.fan, 'ROOT', Path(directory)), patch.object(profile.fan.subprocess, 'run', return_value=blank) as run:
-                with self.assertRaisesRegex(RuntimeError, 'no response'):
-                    profile.fan.write(0x052e, 12)
-                self.assertEqual(run.call_count, 1)
 
     def test_restore_survives_optional_telemetry_failure(self):
         with tempfile.TemporaryDirectory() as directory:

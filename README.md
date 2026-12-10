@@ -1,8 +1,8 @@
 # Huawei MateBook X Pro 2018 fan control for Linux
 
-Experimental fan control for the **2018 Huawei MateBook X Pro, MACH-WX9, BIOS 1.37**. It writes to embedded controller (EC) memory through the Linux ACPI debugger, using a reverse-engineered RPM-control mode. No BIOS flashing or additional kernel module is required.
+Experimental fan control for the **2018 Huawei MateBook X Pro, MACH-WX9, BIOS 1.37**. It writes to embedded controller (EC) memory through the Linux ACPI debugfs interface, using a reverse-engineered RPM-control mode. No BIOS flashing or additional kernel module is required.
 
-Verified on one i7-8550U machine running Ubuntu with kernel 6.8.0-151-generic. Other models and BIOS versions are untested; that does not mean they are incompatible. CLI messages and status output are in English.
+Verified on one i7-8550U machine running Ubuntu with kernels 6.8.0-151-generic and 6.8.0-155-generic. Other models and BIOS versions are untested; that does not mean they are incompatible. CLI messages and status output are in English.
 
 **This changes the laptop's cooling.** The thermal guards and recovery mechanisms are software protections. They cannot recover from a completely frozen kernel or an unresponsive embedded controller. Long-term stability and acoustic noise levels have not been established.
 
@@ -20,9 +20,9 @@ This software does not undervolt the CPU or change its performance or power limi
 - Python 3 and systemd. The model and BIOS above are the only hardware combination tested so far.
 - Root access to `/sys/kernel/debug/acpi/acpidbg`.
 - A kernel built with `CONFIG_ACPI_DEBUGGER=y` and `CONFIG_ACPI_DEBUGGER_USER=y`, with debugfs mounted.
-- The matching kernel's `acpidbg` userspace tool and `timeout`.
+- Access to the existing kernel ACPI debugger interface; no userspace `acpidbg` executable is needed.
 
-On the tested Ubuntu installation, `/usr/bin/acpidbg` belongs to `linux-tools-common` and the actual debugger belongs to `linux-tools-$(uname -r)`. Check availability for your installed kernel before installing packages. If debugfs is not mounted, check your distribution's configuration; the installer does not change it.
+The controller uses Python's standard-library I/O to talk directly to `/sys/kernel/debug/acpi/acpidbg`. The matching kernel's `acpidbg` utility is optional for manual diagnostics. If debugfs is not mounted, check your distribution's configuration; the installer does not change it.
 
 Secure Boot / lockdown compatibility has not been tested. Hardware verification used a kernel reporting lockdown mode `none`.
 
@@ -74,7 +74,7 @@ The profile averages the latest 30 CPU readings and averages the last 10 reading
 
 A higher request must persist for 10 seconds before speed increases; a lower request must persist for 20 seconds before speed decreases. A CPU average of at least 78°C bypasses the increase delay. An instantaneous board reading of at least 63°C requests 5,000 RPM immediately. At instantaneous CPU temperature ≥80°C, board temperature ≥65°C, RPM below 2,400, invalid sensor data or an unexpected control change, it restores firmware control. It can resume after 30 seconds with CPU average below 72°C and instantaneous board temperature below 62°C, provided instantaneous CPU temperature is below 75°C. It leaves firmware in control when the fan is already running below 3,000 RPM.
 
-Systemd monitors the controller with a 20-second watchdog. `ExecStopPost` restores firmware control after termination; failed controllers are retried after 30 seconds. Transient errors cannot permanently exhaust a start-rate limit. Empty EC read responses are retried a bounded number of times; ambiguous writes are not blindly repeated. Optional telemetry errors after confirmed restoration do not invalidate that restoration. This watchdog covers the controller process, not a frozen operating system.
+Systemd monitors the controller with a 20-second watchdog. `ExecStopPost` restores firmware control after termination; failed controllers are retried after 30 seconds. Transient errors cannot permanently exhaust a start-rate limit. Session setup and read failures can be retried once; a hardware command that may already have written is never replayed automatically. Optional telemetry errors after confirmed restoration do not invalidate that restoration. This watchdog covers the controller process, not a frozen operating system.
 
 ### Timed fixed-speed mode
 
@@ -105,9 +105,17 @@ The standard ACPI fan-set method `_FSL` is empty in the examined firmware. A leg
 | `0x0532` | Derived duty percentage, not a control command |
 | `0x0FC6–0x0FC7` | Current firmware-selected RPM target |
 
-The implementation invokes `\_SB.PCI0.LPCB.EC0.RRAM` and `WRAM` through `acpidbg`. Numeric arguments use an explicit `0x` prefix. Restoring the original `0x80` mode with bit 5 set makes the EC reload its current firmware target; the original manual input bytes are restored separately.
+The implementation invokes `\_SB.PCI0.LPCB.EC0.RRAM` and `WRAM` through the kernel debugger interface. Numeric arguments use an explicit `0x` prefix. Restoring the original `0x80` mode with bit 5 set makes the EC reload its current firmware target; the original manual input bytes are restored separately.
 
 The EC fan-control routine was located at image offset `0x93F4`. BIOS or EC updates can change these details. Matching ACPI method names alone do not prove that the underlying EC addresses are compatible.
+
+## ACPI transport reliability
+
+Each serialized session sends a read-only `evaluate \_REV` synchronization request first and waits for that response's complete prompt. Only then is the EC command sent. Fragmented or delayed initial prompts and temporary zero-length startup reads cannot be mistaken for an EC response. Userspace send/read waits have deadlines; kernel stalls still cannot be made safe by userspace timeouts alone.
+
+The previous `acpidbg -b` transport intermittently returned an empty response or waited until its subprocess timeout. Its batch startup/flush logic was a suspected contributor, not a conclusively isolated root cause: a short 300-read comparison did not reproduce that timeout. The replacement explicitly synchronizes the session rather than depending on that flush behavior. A naive direct prototype also exposed transient zero-length startup reads, which the new transport handles within its deadline.
+
+A read or a failed session setup may be retried once. Once a hardware command starts being sent, write errors remain ambiguous and cause restoration/fallback instead of replaying the write. This change does not alter EC addresses, temperature cutoffs or the fan curve.
 
 ## Verification and limits
 
@@ -121,7 +129,7 @@ Hardware checks on December 9–10, 2026 included:
 
 Some lifecycle checks used a temporary CPU performance cap to keep thermal conditions controlled. That cap is not part of this software. The first direct RPM test also ran with stock CPU limits and fell back to firmware control during a temperature spike. Boot enablement was checked through systemd; an additional reboot after installation was not performed. High load, suspend/resume and long-term operation need further validation.
 
-Ten unit checks cover hardware opt-in, target selection and delays, cleanup ownership, sensor failure, empty reads, restoration telemetry and debugger contention:
+Thirteen unit checks cover hardware opt-in, target selection and delays, cleanup ownership, sensor failure, restoration telemetry and the synchronized transport:
 
 ```sh
 python3 -m unittest discover -v

@@ -11,5 +11,5 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m unittest discover -v
-      - run: python -m py_compile mbxp_fan.py mbxp_fan_quiet.py test_profile.py
+      - run: python -m py_compile acpi_debugger.py mbxp_fan.py mbxp_fan_quiet.py test_profile.py test_acpi_debugger.py
       - run: bash -n install.sh && sh -n mbxp-fan

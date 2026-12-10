@@ -14,7 +14,7 @@ if [[ $EUID -ne 0 ]]; then
   echo "Run this installer with sudo." >&2
   exit 1
 fi
-for tool in python3 systemctl systemd-analyze acpidbg timeout install; do
+for tool in python3 systemctl systemd-analyze install; do
   command -v "$tool" >/dev/null || { echo "Missing required tool: $tool" >&2; exit 1; }
 done
 if [[ ! -r /sys/kernel/debug/acpi/acpidbg ]]; then
@@ -30,7 +30,7 @@ import mbxp_fan
 model = Path('/sys/class/dmi/id/product_name').read_text().strip()
 bios = Path('/sys/class/dmi/id/bios_version').read_text().strip()
 mbxp_fan.check_hardware(model, bios, allow_untested=sys.argv[2] == 'yes')
-for name in ('mbxp_fan.py', 'mbxp_fan_quiet.py', 'test_profile.py'):
+for name in ('mbxp_fan.py', 'mbxp_fan_quiet.py', 'acpi_debugger.py', 'test_profile.py', 'test_acpi_debugger.py'):
     path = Path(sys.argv[1]) / name
     compile(path.read_text(), str(path), 'exec')
 PY
@@ -55,13 +55,13 @@ install -d -m 755 "$destination"
 if [[ -f $destination/mbxp_fan.py ]]; then
   backup="$destination/backups/$(date -u +%Y%m%dT%H%M%SZ)-$$"
   install -d -m 755 "$backup"
-  for file in mbxp_fan.py mbxp_fan_quiet.py README.md; do
+  for file in mbxp_fan.py mbxp_fan_quiet.py acpi_debugger.py README.md; do
     if [[ -f $destination/$file ]]; then
       install -m 644 "$destination/$file" "$backup/$file"
     fi
   done
 fi
-install -m 755 "$source_dir/mbxp_fan.py" "$source_dir/mbxp_fan_quiet.py" "$destination/"
+install -m 755 "$source_dir/mbxp_fan.py" "$source_dir/mbxp_fan_quiet.py" "$source_dir/acpi_debugger.py" "$destination/"
 install -m 644 "$source_dir/README.md" "$source_dir/LICENSE" "$destination/"
 install -m 644 "$source_dir/mbxp-fan-quiet.service" /etc/systemd/system/mbxp-fan-quiet.service
 install -m 755 "$source_dir/mbxp-fan" /usr/local/bin/mbxp-fan

@@ -11,6 +11,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
+import acpi_debugger
 
 ROOT = Path('/run/mbxp-fan')
 STATE = ROOT / 'session.json'
@@ -60,17 +61,13 @@ def acpi(method, *args):
     with (ROOT / 'acpi.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         text = 'evaluate ' + ACPI + method + ''.join(' 0x%X' % n for n in args)
-        for attempt in range(4):
-            p = subprocess.run(['/usr/bin/timeout', '4', '/usr/bin/acpidbg', '-b', text], capture_output=True, text=True, timeout=6)
-            empty_read = method == 'RRAM' and p.returncode in (0, 1) and not p.stdout.strip() and not p.stderr.strip()
-            if ('Device or resource busy' in p.stderr or empty_read) and attempt < 3:
-                time.sleep(0.1 * (attempt + 1))
-                continue
-            break
-        match = re.search(r'\[Integer\]\s*=\s*([0-9A-Fa-f]+)', p.stdout)
-        if p.returncode or not match:
-            detail = (p.stderr or p.stdout).strip()[-300:] or f'no response (exit {p.returncode})'
-            raise RuntimeError('ACPI command failed: ' + method + ': ' + detail)
+        try:
+            output = acpi_debugger.evaluate(text, read_only=method == 'RRAM')
+        except acpi_debugger.DebuggerError as exc:
+            raise RuntimeError('ACPI command failed: ' + method + ': ' + str(exc)) from exc
+        match = re.search(r'\[Integer\]\s*=\s*([0-9A-Fa-f]+)', output)
+        if not match:
+            raise RuntimeError('ACPI command returned no integer: ' + method + ': ' + output[-300:])
         value = int(match.group(1), 16)
         if value == 0xffffffffffffffff:
             raise RuntimeError('EC did not respond: ' + method)
@@ -168,7 +165,8 @@ def restore(session, reason='restoration'):
         except Exception as exc:
             log('restore-telemetry-unavailable', error=str(exc))
         log('automatic-restored', reason=reason, flags=flags, **details)
-        subprocess.run(['systemctl', 'stop', state['timer'] + '.timer'], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if state.get('kind') != 'permanent':
+            subprocess.run(['systemctl', 'stop', state['timer'] + '.timer'], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def run_session(session):
