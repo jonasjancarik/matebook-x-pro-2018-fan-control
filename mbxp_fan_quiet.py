@@ -36,7 +36,7 @@ def live(phase, data=None, target=None):
     os.replace(temp, LIVE)
 
 
-def restore_active(reason='ukončení trvalého profilu'):
+def restore_active(reason='persistent profile stopped'):
     state = fan.load_state()
     if state and state.get('kind') == 'permanent' and not state.get('restored'):
         fan.restore(state['id'], reason)
@@ -54,7 +54,7 @@ def target_for(cpu, board):
 
 def run():
     fan.check_machine()
-    restore_active('obnova před spuštěním')
+    restore_active('restoration before startup')
     history = collections.deque(maxlen=8)
     session = None
     target = None
@@ -62,7 +62,7 @@ def run():
     cool_since = None
     tick = 0
     def interrupted(signum, frame):
-        raise InterruptedError('služba byla zastavena')
+        raise InterruptedError('service stopped')
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     notify('READY=1\nWATCHDOG=1')
@@ -78,15 +78,15 @@ def run():
             if session:
                 why = fan.unsafe(data)
                 if flags is not None and (flags & 3 != 2 or fan.word(0x052c) != target):
-                    why = 'firmware změnil řídicí režim nebo požadované otáčky'
+                    why = 'firmware changed the control mode or requested speed'
                 if why:
                     fan.log('permanent-fallback', reason=why, **data)
-                    restore_active('teplotní ochrana: ' + why)
+                    restore_active('safety fallback: ' + why)
                     session = None
                     target = None
                     cool_since = None
                     history.clear()
-                    live('tovární automatika; čekám na vychladnutí', data)
+                    live('firmware control; waiting for temperatures to fall', data)
                 else:
                     desired = target_for(filtered_cpu, board)
                     # Increase promptly; allow at least 20 seconds before a decrease.
@@ -98,12 +98,12 @@ def run():
                         state['rpm'] = target
                         fan.save_state(state)
                         fan.log('permanent-target', target_rpm=target, **data)
-                    live('tichý profil', data, target)
+                    live('quiet profile', data, target)
             else:
                 # Leave already quieter firmware operation alone. Resume after 30 cool seconds.
                 cool = filtered_cpu < 70 and board < 60 and data['rpm'] >= 3000
                 if flags is not None and flags & 3:
-                    raise RuntimeError('Jiný ruční režim převzal ventilátor.')
+                    raise RuntimeError('Another manual mode took control of the fan.')
                 if not cool:
                     cool_since = None
                 elif cool_since is None:
@@ -111,7 +111,7 @@ def run():
                 if cool_since is not None and time.monotonic() - cool_since >= 30 and cpu < 75:
                     baseline = fan.read(0x03e8) & ~0x20
                     if baseline != 0x80:
-                        raise RuntimeError('Neočekávaný výchozí režim: ' + hex(baseline))
+                        raise RuntimeError('Unexpected initial control mode: ' + hex(baseline))
                     session = uuid.uuid4().hex[:12]
                     target = target_for(filtered_cpu, board)
                     state = {'id': session, 'kind': 'permanent', 'flags': baseline, 'manual_hi': fan.read(0x052e), 'manual_lo': fan.read(0x052f), 'rpm': target, 'unit': UNIT, 'timer': UNIT + '-no-expiry', 'restored': False}
@@ -119,9 +119,9 @@ def run():
                     fan.set_target(target)
                     last_change = time.monotonic()
                     fan.log('permanent-started', target_rpm=target, **data)
-                    live('tichý profil', data, target)
+                    live('quiet profile', data, target)
                 else:
-                    live('tovární automatika; čekám na vychladnutí', data)
+                    live('firmware control; waiting for temperatures to fall', data)
             if tick % 15 == 0:
                 fan.log('permanent-sample', phase='quiet' if session else 'firmware', target_rpm=target, **data)
             notify('WATCHDOG=1')
@@ -131,13 +131,13 @@ def run():
         pass
     finally:
         restore_active()
-        live('vypnuto; tovární automatika')
+        live('disabled; firmware control')
 
 
 if __name__ == '__main__':
     fan.check_machine()
     if sys.argv[1:] == ['--restore']:
-        restore_active('obnova po ukončení služby')
+        restore_active('restoration after service termination')
     elif not sys.argv[1:]:
         run()
     else:

@@ -7,6 +7,22 @@ from unittest.mock import patch
 import mbxp_fan_quiet as profile
 
 class QuietProfileChecks(unittest.TestCase):
+    def test_untested_hardware_needs_an_explicit_opt_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            approval = Path(directory) / 'approval.json'
+            with patch.object(profile.fan, 'HARDWARE_APPROVAL', approval), patch('sys.stderr'):
+                profile.fan.check_hardware('MACH-WX9', '1.37')
+                with self.assertRaisesRegex(RuntimeError, '--allow-untested-hardware'):
+                    profile.fan.check_hardware('OTHER', '2.0')
+                profile.fan.check_hardware('OTHER', '2.0', allow_untested=True)
+                self.assertFalse(approval.exists())
+                approval.write_text(json.dumps({'model':'OTHER', 'bios':'2.0'}))
+                profile.fan.check_hardware('OTHER', '2.0')
+                with self.assertRaises(RuntimeError):
+                    profile.fan.check_hardware('OTHER', '2.1')
+                with self.assertRaises(RuntimeError):
+                    profile.fan.check_hardware('DIFFERENT', '2.0')
+
     def test_busy_debugger_retries_without_losing_hex_arguments(self):
         with tempfile.TemporaryDirectory() as directory:
             replies=[SimpleNamespace(returncode=1,stdout='',stderr='open: Device or resource busy'),SimpleNamespace(returncode=0,stdout='[Integer] = 0000000000000080',stderr='')]

@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-case "${1:-}" in
-  ""|--check) ;;
-  *) echo "Usage: sudo ./install.sh [--check]" >&2; exit 2 ;;
-esac
+check_only=no
+allow_untested=no
+for arg in "$@"; do
+  case "$arg" in
+    --check) check_only=yes ;;
+    --allow-untested-hardware) allow_untested=yes ;;
+    *) echo "Usage: sudo ./install.sh [--check] [--allow-untested-hardware]" >&2; exit 2 ;;
+  esac
+done
 if [[ $EUID -ne 0 ]]; then
   echo "Run this installer with sudo." >&2
-  exit 1
-fi
-if [[ $(cat /sys/class/dmi/id/product_name) != MACH-WX9 ]] || [[ $(cat /sys/class/dmi/id/bios_version) != 1.37 ]]; then
-  echo "Supported hardware: Huawei MACH-WX9, BIOS 1.37 only." >&2
   exit 1
 fi
 for tool in python3 systemctl systemd-analyze acpidbg timeout install; do
@@ -21,15 +22,20 @@ if [[ ! -r /sys/kernel/debug/acpi/acpidbg ]]; then
   exit 1
 fi
 source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-python3 - "$source_dir" <<'PY'
+python3 -B - "$source_dir" "$allow_untested" <<'PY'
 import sys
 from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import mbxp_fan
+model = Path('/sys/class/dmi/id/product_name').read_text().strip()
+bios = Path('/sys/class/dmi/id/bios_version').read_text().strip()
+mbxp_fan.check_hardware(model, bios, allow_untested=sys.argv[2] == 'yes')
 for name in ('mbxp_fan.py', 'mbxp_fan_quiet.py', 'test_profile.py'):
     path = Path(sys.argv[1]) / name
     compile(path.read_text(), str(path), 'exec')
 PY
 systemd-analyze verify "$source_dir/mbxp-fan-quiet.service"
-if [[ ${1:-} == --check ]]; then
+if [[ $check_only == yes ]]; then
   echo "Hardware, tools, Python syntax and service definition passed preflight. No fan settings changed."
   exit 0
 fi
@@ -59,6 +65,16 @@ install -m 755 "$source_dir/mbxp_fan.py" "$source_dir/mbxp_fan_quiet.py" "$desti
 install -m 644 "$source_dir/README.md" "$source_dir/LICENSE" "$destination/"
 install -m 644 "$source_dir/mbxp-fan-quiet.service" /etc/systemd/system/mbxp-fan-quiet.service
 install -m 755 "$source_dir/mbxp-fan" /usr/local/bin/mbxp-fan
+if [[ $allow_untested == yes ]]; then
+  install -d -m 755 /etc/mbxp-fan
+  python3 - <<'PY'
+import json
+from pathlib import Path
+approval = {'model': Path('/sys/class/dmi/id/product_name').read_text().strip(),
+            'bios': Path('/sys/class/dmi/id/bios_version').read_text().strip()}
+Path('/etc/mbxp-fan/untested-hardware.json').write_text(json.dumps(approval) + '\n')
+PY
+fi
 systemctl daemon-reload
 echo "Installed. No new fan mode was started."
 echo "Read state: sudo mbxp-fan status"

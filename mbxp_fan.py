@@ -19,6 +19,7 @@ ACPI = r'\_SB.PCI0.LPCB.EC0.'
 RPM_PATH = Path('/sys/bus/acpi/devices/INT3404:00/fan_speed_rpm')
 CPU_LIMIT = 80
 BOARD_LIMIT = 65
+HARDWARE_APPROVAL = Path('/etc/mbxp-fan/untested-hardware.json')
 
 
 def log(event, **details):
@@ -29,13 +30,29 @@ def command(argv, **kwargs):
     return subprocess.run(argv, check=True, **kwargs)
 
 
+def check_hardware(model, bios, allow_untested=False):
+    if (model, bios) == ('MACH-WX9', '1.37'):
+        return
+    expected = {'model': model, 'bios': bios}
+    try:
+        approved = json.loads(HARDWARE_APPROVAL.read_text()) == expected
+    except (OSError, ValueError):
+        approved = False
+    if not (allow_untested or approved):
+        raise RuntimeError(
+            f'Untested hardware: {model}, BIOS {bios}. '
+            'After checking EC compatibility, install with --allow-untested-hardware to opt in.')
+    print(
+        f'Warning: {model}, BIOS {bios} has not been validated. '
+        'EC addresses and cooling behavior may differ.', file=sys.stderr)
+
+
 def check_machine():
     if os.geteuid() != 0:
-        raise RuntimeError('Spusťte přes sudo: přístup k ACPI vyžaduje správce.')
+        raise RuntimeError('Run with sudo: ACPI access requires administrator privileges.')
     model = Path('/sys/class/dmi/id/product_name').read_text().strip()
     bios = Path('/sys/class/dmi/id/bios_version').read_text().strip()
-    if (model, bios) != ('MACH-WX9', '1.37'):
-        raise RuntimeError('Ovládání je ověřené pouze pro MACH-WX9 s BIOSem 1.37.')
+    check_hardware(model, bios)
     ROOT.mkdir(mode=0o700, exist_ok=True)
 
 
@@ -52,10 +69,10 @@ def acpi(method, *args):
         match = re.search(r'\[Integer\]\s*=\s*([0-9A-Fa-f]+)', p.stdout)
         if p.returncode or not match:
             detail = (p.stderr or p.stdout).strip()[-300:]
-            raise RuntimeError('ACPI příkaz selhal: ' + method + ': ' + detail)
+            raise RuntimeError('ACPI command failed: ' + method + ': ' + detail)
         value = int(match.group(1), 16)
         if value == 0xffffffffffffffff:
-            raise RuntimeError('EC neodpověděl: ' + method)
+            raise RuntimeError('EC did not respond: ' + method)
         return value
 
 
@@ -65,7 +82,7 @@ def read(address):
 
 def write(address, value):
     if acpi('WRAM', address, value) != 1:
-        raise RuntimeError('EC odmítl zápis na ' + hex(address))
+        raise RuntimeError('EC rejected a write at ' + hex(address))
 
 
 def word(address):
@@ -80,10 +97,10 @@ def temperatures():
         except (ValueError, OSError):
             pass
     if not all(name in values for name in ['x86_pkg_temp', 'pch_skylake']):
-        raise RuntimeError('Chybí teplotní údaj CPU nebo čipové sady.')
+        raise RuntimeError('CPU or chipset temperature is unavailable.')
     for name, value in values.items():
         if (name.startswith('SEN') or name in ('x86_pkg_temp', 'pch_skylake')) and not 0 <= value <= 110:
-            raise RuntimeError('Neplatný teplotní údaj: ' + name)
+            raise RuntimeError('Invalid temperature reading: ' + name)
     return values
 
 
@@ -94,12 +111,12 @@ def snapshot():
 def unsafe(data, starting=False):
     temps = data['temperatures_c']
     if temps['x86_pkg_temp'] >= (75 if starting else CPU_LIMIT):
-        return 'CPU je příliš horké'
+        return 'CPU temperature is too high'
     for name, value in temps.items():
         if (name.startswith('SEN') or name == 'pch_skylake') and value >= (60 if starting else BOARD_LIMIT):
-            return 'Vysoká teplota: ' + name
+            return 'Temperature is too high: ' + name
     if data['rpm'] < (2800 if starting else 2400):
-        return 'Otáčky ventilátoru jsou příliš nízké'
+        return 'Fan speed is too low'
     return None
 
 
@@ -116,16 +133,16 @@ def save_state(state):
 def set_target(target):
     flags = read(0x03e8)
     if flags & 0x03 not in (0, 2):
-        raise RuntimeError('Ventilátor už ovládá jiný ruční režim.')
+        raise RuntimeError('Another manual mode is already controlling the fan.')
     write(0x052e, target >> 8)
     write(0x052f, target & 255)
     write(0x03e8, (flags & ~0x13) | 0x22)
     time.sleep(0.25)
     if read(0x03e8) & 0x03 != 2 or word(0x052c) != target:
-        raise RuntimeError('Firmware nepotvrdil požadované otáčky.')
+        raise RuntimeError('Firmware did not confirm the requested fan speed.')
 
 
-def restore(session, reason='obnovení'):
+def restore(session, reason='restoration'):
     # Serialize duplicate restoration from finally, ExecStopPost and timer.
     with (ROOT / 'restore.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -141,7 +158,7 @@ def restore(session, reason='obnovení'):
             if flags & 0x23 == 0 and flags & 0x80 == state['flags'] & 0x80:
                 break
         else:
-            raise RuntimeError('Návrat firmwarové automatiky se nepotvrdil.')
+            raise RuntimeError('Could not confirm that firmware fan control was restored.')
         state.update(restored=True, reason=reason, finished=time.time())
         save_state(state)
         log('automatic-restored', reason=reason, flags=flags, target_rpm=word(0x052c), firmware_target_rpm=word(0x0fc6), **snapshot())
@@ -151,10 +168,10 @@ def restore(session, reason='obnovení'):
 def run_session(session):
     state = load_state()
     if not state or state['id'] != session or state.get('restored'):
-        raise RuntimeError('Relace není připravená.')
-    reason = 'vypršel čas'
+        raise RuntimeError('The fan session is not ready.')
+    reason = 'time limit reached'
     def interrupted(signum, frame):
-        raise InterruptedError('služba byla zastavena')
+        raise InterruptedError('service stopped')
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     try:
@@ -164,7 +181,7 @@ def run_session(session):
             raise RuntimeError(why)
         current_flags = read(0x03e8)
         if current_flags & ~0x20 != state['flags']:
-            raise RuntimeError('Řídicí režim se od přípravy změnil: ' + hex(current_flags))
+            raise RuntimeError('Control mode changed after preflight: ' + hex(current_flags))
         set_target(state['rpm'])
         log('quiet-started', target_rpm=state['rpm'], minutes=state['minutes'], **data)
         tick = 0
@@ -172,12 +189,12 @@ def run_session(session):
             data = snapshot()
             why = unsafe(data)
             if why:
-                reason = 'teplotní ochrana: ' + why
+                reason = 'safety fallback: ' + why
                 log('safety-fallback', reason=reason, **data)
                 break
             if tick % 5 == 0:
                 if read(0x03e8) & 0x03 != 2 or word(0x052c) != state['rpm']:
-                    raise RuntimeError('Firmware změnil režim; vracím automatiku.')
+                    raise RuntimeError('Firmware changed the control mode; restoring firmware control.')
                 log('quiet-sample', **data)
             tick += 1
             time.sleep(1)
@@ -190,21 +207,21 @@ def run_session(session):
 
 def quiet(args):
     if subprocess.run(['systemctl', 'is-active', '--quiet', 'mbxp-fan-quiet.service']).returncode == 0:
-        raise RuntimeError('Běží trvalý profil. Nejdřív jej vypněte pomocí auto.')
+        raise RuntimeError('The persistent profile is running. Run sudo mbxp-fan auto first.')
     if not 3000 <= args.rpm <= 6000 or not 1 <= args.minutes <= 120:
-        raise RuntimeError('Povolený rozsah: 3000–6000 ot./min, 1–120 minut.')
+        raise RuntimeError('Allowed range: 3000-6000 RPM, 1-120 minutes.')
     with (ROOT / 'launch.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         previous = load_state()
         if previous and not previous.get('restored'):
-            raise RuntimeError('Tichý režim už běží nebo čeká na obnovu. Použijte auto.')
+            raise RuntimeError('A fan session is running or awaiting restoration. Run sudo mbxp-fan auto first.')
         flags = read(0x03e8) & ~0x20
         if flags != 0x80:
-            raise RuntimeError('Neočekávaný výchozí režim; žádný zápis se neprovede.')
+            raise RuntimeError('Unexpected initial control mode; no writes will be performed.')
         data = snapshot()
         why = unsafe(data, starting=True)
         if why:
-            raise RuntimeError(why + '; ponechávám automatiku.')
+            raise RuntimeError(why + '; leaving firmware control active.')
         if args.dry_run:
             log('dry-run-passed', target_rpm=args.rpm, minutes=args.minutes, **data)
             return
@@ -215,9 +232,9 @@ def quiet(args):
             command(['systemd-run', '--quiet', '--collect', '--unit=' + state['timer'], '--on-active=%ds' % (args.minutes * 60 + 15), '--timer-property=AccuracySec=1s', '/usr/bin/python3', str(SCRIPT), '_restore', '--session', session])
             command(['systemd-run', '--quiet', '--collect', '--unit=' + state['unit'], '--property=RuntimeMaxSec=%ds' % (args.minutes * 60 + 10), '--property=ExecStopPost=/usr/bin/python3 %s _restore --session %s' % (SCRIPT, session), '/usr/bin/python3', str(SCRIPT), '_run', '--session', session])
         except Exception:
-            restore(session, 'spuštění služby selhalo')
+            restore(session, 'service startup failed')
             raise
-        print('Tichý režim spuštěn: %d ot./min, nejvýše %d minut. Teplotní ochrana může dříve vrátit automatiku.' % (args.rpm, args.minutes))
+        print('Quiet mode started: %d RPM for up to %d minutes. Thermal protection may restore firmware control earlier.' % (args.rpm, args.minutes))
 
 
 def automatic():
@@ -226,7 +243,7 @@ def automatic():
     state = load_state()
     if state and not state.get('restored'):
         subprocess.run(['systemctl', 'stop', state['unit']], check=False)
-        restore(state['id'], 'ručně vrácena automatika')
+        restore(state['id'], 'firmware control requested by the user')
     status()
 
 
@@ -234,7 +251,7 @@ def status():
     flags = read(0x03e8)
     state = load_state()
     owned = bool(state and not state.get('restored'))
-    mode = 'tichý režim' if owned and flags & 3 == 2 else ('automatika firmware' if flags & 3 == 0 else 'jiný ruční režim')
+    mode = 'quiet mode' if owned and flags & 3 == 2 else ('firmware control' if flags & 3 == 0 else 'another manual mode')
     value = {'mode': mode, 'flags': hex(flags), 'target_rpm': word(0x052c), **snapshot()}
     if owned:
         value['service'] = state['unit']
@@ -249,7 +266,7 @@ def status():
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Dočasný nebo trvalý tichý profil ventilátoru mbxp.')
+    parser = argparse.ArgumentParser(description='Timed or persistent quiet fan control for the MateBook X Pro.')
     sub = parser.add_subparsers(dest='action', required=True)
     sub.add_parser('status')
     sub.add_parser('auto')
@@ -279,13 +296,13 @@ def main():
         elif state:
             command(['journalctl', '-u', state['unit'], '-n', '50', '--no-pager', '-o', 'cat'])
         else:
-            print('Zatím nebyla spuštěna žádná relace.')
+            print('No fan session has been started yet.')
     elif args.action == '_run': run_session(args.session)
-    elif args.action == '_restore': restore(args.session, 'záložní obnova nebo ukončení služby')
+    elif args.action == '_restore': restore(args.session, 'backup restoration or service termination')
 
 
 if __name__ == '__main__':
     try: main()
     except Exception as exc:
-        print('Chyba: ' + str(exc), file=sys.stderr)
+        print('Error: ' + str(exc), file=sys.stderr)
         sys.exit(1)

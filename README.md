@@ -2,7 +2,7 @@
 
 Experimental fan control for the **2018 Huawei MateBook X Pro, MACH-WX9, BIOS 1.37**. It writes to embedded controller (EC) memory through the Linux ACPI debugger, using a reverse-engineered RPM-control mode. No BIOS flashing or additional kernel module is required.
 
-Verified on one i7-8550U machine running Ubuntu with kernel 6.8.0-151-generic. The hardware guard intentionally rejects other models and BIOS versions. CLI messages are currently in Czech.
+Verified on one i7-8550U machine running Ubuntu with kernel 6.8.0-151-generic. Other models and BIOS versions are untested; that does not mean they are incompatible. CLI messages and status output are in English.
 
 **This changes the laptop's cooling.** The thermal guards and recovery mechanisms are software protections. They cannot recover from a completely frozen kernel or an unresponsive embedded controller. Long-term stability and acoustic noise levels have not been established.
 
@@ -17,7 +17,7 @@ This software does not undervolt the CPU or change its performance or power limi
 
 ## Requirements
 
-- Exact model and BIOS above; Python 3 and systemd.
+- Python 3 and systemd. The model and BIOS above are the only hardware combination tested so far.
 - Root access to `/sys/kernel/debug/acpi/acpidbg`.
 - A kernel built with `CONFIG_ACPI_DEBUGGER=y` and `CONFIG_ACPI_DEBUGGER_USER=y`, with debugfs mounted.
 - The matching kernel's `acpidbg` userspace tool and `timeout`.
@@ -37,6 +37,17 @@ sudo mbxp-fan status
 ```
 
 Installation alone starts no new fan mode. Existing active sessions must first be stopped with `sudo mbxp-fan auto`. When updating, the installer backs up existing scripts under `/usr/local/lib/mbxp-fan/backups/`.
+
+### Other models and BIOS versions
+
+A model name or BIOS version alone does not establish compatibility. The EC memory layout must match the [addresses documented below](#reverse-engineering-notes). Untested hardware is refused by default to avoid silently writing to unrelated registers, but it can be explicitly enabled:
+
+```sh
+sudo ./install.sh --check --allow-untested-hardware
+sudo ./install.sh --allow-untested-hardware
+```
+
+The check-only command changes no fan settings and records no approval. Installation records approval for the detected model/BIOS pair in `/etc/mbxp-fan/untested-hardware.json`, so subsequent commands and the boot service use the same choice. A different model or a BIOS update requires a new opt-in. The tool continues to warn that compatibility is unverified. This flag does not discover or adapt EC addresses.
 
 ### Persistent quiet profile
 
@@ -61,7 +72,7 @@ The profile averages the latest eight CPU readings and considers the hottest ava
 | CPU at least 71°C **or** board at least 59°C | 4,200 RPM |
 | CPU at least 76°C **or** board at least 62°C | 5,000 RPM |
 
-It increases the target immediately and waits at least 20 seconds before decreasing it. At instantaneous CPU temperature ≥80°C, board temperature ≥65°C, RPM below 2,400, invalid sensor data or an unexpected control change, it restores firmware control. It can resume after 30 seconds with CPU average below 70°C and board temperature below 60°C, provided instantaneous CPU temperature is below 75°C. It does not take over when firmware is already running the fan more quietly.
+It increases the target immediately and waits at least 20 seconds before decreasing it. At instantaneous CPU temperature ≥80°C, board temperature ≥65°C, RPM below 2,400, invalid sensor data or an unexpected control change, it restores firmware control. It can resume after 30 seconds with CPU average below 70°C and board temperature below 60°C, provided instantaneous CPU temperature is below 75°C. It leaves firmware in control when the fan is already running below 3,000 RPM.
 
 Systemd monitors the controller with a 20-second watchdog. `ExecStopPost` restores firmware control after termination; failed controllers are retried after 20 seconds. This watchdog covers the controller process, not a frozen operating system.
 
@@ -96,7 +107,7 @@ The standard ACPI fan-set method `_FSL` is empty in the examined firmware. A leg
 
 The implementation invokes `\_SB.PCI0.LPCB.EC0.RRAM` and `WRAM` through `acpidbg`. Numeric arguments use an explicit `0x` prefix. Restoring the original `0x80` mode with bit 5 set makes the EC reload its current firmware target; the original manual input bytes are restored separately.
 
-The EC fan-control routine was located at image offset `0x93F4`. BIOS or EC updates can change these details. Do not bypass the hardware guard merely because another machine exposes methods with the same names.
+The EC fan-control routine was located at image offset `0x93F4`. BIOS or EC updates can change these details. Matching ACPI method names alone do not prove that the underlying EC addresses are compatible.
 
 ## Verification and limits
 
@@ -110,7 +121,7 @@ Hardware checks on December 9–10, 2026 included:
 
 Some lifecycle checks used a temporary CPU performance cap to keep thermal conditions controlled. That cap is not part of this software. The first direct RPM test also ran with stock CPU limits and fell back to firmware control during a temperature spike. Boot enablement was checked through systemd; an additional reboot after installation was not performed. High load, suspend/resume and long-term operation need further validation.
 
-Six unit checks cover target selection, cleanup ownership, sensor failure and debugger contention:
+Seven unit checks cover hardware opt-in, target selection, cleanup ownership, sensor failure and debugger contention:
 
 ```sh
 python3 -m unittest discover -v
