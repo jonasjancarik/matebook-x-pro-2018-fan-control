@@ -111,11 +111,17 @@ The EC fan-control routine was located at image offset `0x93F4`. BIOS or EC upda
 
 ## ACPI transport reliability
 
-Each serialized session sends a read-only `evaluate \_REV` synchronization request first and waits for that response's complete prompt. Only then is the EC command sent. Fragmented or delayed initial prompts and temporary zero-length startup reads cannot be mistaken for an EC response. Userspace send/read waits have deadlines; kernel stalls still cannot be made safe by userspace timeouts alone.
+The previous `acpidbg -b` transport intermittently returned an empty response or waited until its subprocess timed out. Its batch startup/flush logic is suspected to have contributed, but the root cause has not been conclusively isolated: a short 300-read comparison did not reproduce the timeout.
 
-The previous `acpidbg -b` transport intermittently returned an empty response or waited until its subprocess timeout. Its batch startup/flush logic was a suspected contributor, not a conclusively isolated root cause: a short 300-read comparison did not reproduce that timeout. The replacement explicitly synchronizes the session rather than depending on that flush behavior. A naive direct prototype also exposed transient zero-length startup reads, which the new transport handles within its deadline.
+The replacement explicitly synchronizes each serialized session instead of relying on that flush behavior. It first sends a read-only `evaluate \_REV` request and waits for the complete response prompt before sending the EC command. This prevents fragmented or delayed initial prompts from being mistaken for an EC response. It also handles temporary zero-length startup reads, observed in a naive direct prototype, within the transport's deadline.
 
-A read or a failed session setup may be retried once. Once a hardware command starts being sent, write errors remain ambiguous and cause restoration/fallback instead of replaying the write. This change does not alter EC addresses, temperature cutoffs or the fan curve.
+A read or failed session setup may be retried once. However, if an error occurs after transmission of an EC write command has begun, its outcome remains ambiguous. Instead of replaying the write, the system initiates restoration/fallback.
+
+Userspace send and read waits have deadlines, but userspace timeouts alone cannot make kernel stalls safe.
+
+This change does not alter EC addresses, temperature cutoffs, or the fan curve.
+
+On the tested machine with kernel 6.8.0-155-generic, the synchronized backend completed 1,000 read requests with no failed requests. The maximum request duration was 2.24 seconds including retries. A subsequent six-minute 3,500 RPM run ended normally on its time limit: settled samples were 3,483–3,558 RPM and CPU temperature was 55–63°C. That run used temporary 8/10 W CPU limits with turbo disabled, which were then restored. Twelve separate CLI status calls during regulation also succeeded. These are limited-duration results, not proof that every future firmware/kernel stall is resolved.
 
 ## Verification and limits
 
