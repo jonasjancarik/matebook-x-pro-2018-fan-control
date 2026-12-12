@@ -41,6 +41,22 @@ class QuietProfileChecks(unittest.TestCase):
                 profile.fan.restore('test')
                 self.assertTrue(save.call_args.args[0]['restored'])
 
+    def test_power_recovers_gradually_and_restores_original_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / str(i) for i in range(3)]
+            initial = [0, 15000000, 44000000]
+            for path, value in zip(paths, initial):
+                path.write_text(str(value))
+            with patch.object(profile, 'LIMITS', paths), patch.object(profile, 'POWER_STATE', Path(directory) / 'power.json'), patch.object(profile.fan, 'log'):
+                controller = profile.PowerProfile()
+                self.assertEqual(controller.update(61, 55, 0), [5, 6])
+                self.assertEqual(controller.update(61, 55, 30), [6, 7])
+                controller.update(61, 55, 31)
+                self.assertEqual(controller.update(61, 55, 61), [8, 10])
+                self.assertEqual(controller.update(61, 61, 62), [5, 6])
+                profile.restore_power()
+                self.assertEqual(profile.power_values(), initial)
+
     def test_hot_board_raises_speed_even_with_cool_cpu(self):
         self.assertEqual(profile.target_for(55, 63), 5000)
         self.assertEqual(profile.target_for(55, 61), 4200)

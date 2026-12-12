@@ -16,6 +16,78 @@ UNIT = 'mbxp-fan-quiet'
 LIVE = fan.ROOT / 'permanent.json'
 
 
+ADAPTIVE = os.getenv('MBXP_ADAPTIVE_POWER') == '1'
+POWER_STATE = fan.ROOT / 'power.json'
+LIMITS = (
+    Path('/sys/devices/system/cpu/intel_pstate/no_turbo'),
+    Path('/sys/class/powercap/intel-rapl:0/constraint_0_power_limit_uw'),
+    Path('/sys/class/powercap/intel-rapl:0/constraint_1_power_limit_uw'),
+)
+
+
+def power_values():
+    return [int(path.read_text()) for path in LIMITS]
+
+
+def apply_power(values):
+    for path, value in zip(LIMITS, values):
+        if int(path.read_text()) != value:
+            path.write_text(str(value))
+    if power_values() != values:
+        raise RuntimeError('CPU limits did not match the requested settings')
+
+
+def restore_power():
+    if POWER_STATE.exists():
+        original = json.loads(POWER_STATE.read_text())
+        apply_power(original)
+        POWER_STATE.unlink()
+        fan.log('power-restored', settings=original)
+
+
+def power_target(cpu, board):
+    if cpu >= 72 or board >= 61:
+        return 5
+    if cpu >= 66 or board >= 58:
+        return 6
+    return 8
+
+
+class PowerProfile:
+    def __init__(self):
+        self.original = power_values()
+        temp = POWER_STATE.with_suffix('.new')
+        temp.write_text(json.dumps(self.original))
+        os.replace(temp, POWER_STATE)
+        self.watts = None
+        self.cool_since = None
+        self.set_limit(5)
+
+    def set_limit(self, watts):
+        values = [1, min(self.original[1], watts * 1000000),
+                  min(self.original[2], (watts + (2 if watts == 8 else 1)) * 1000000)]
+        apply_power(values)
+        self.watts = watts
+        self.values = values
+        self.cool_since = None
+        fan.log('power-limits', settings=values)
+
+    def update(self, cpu, board, now):
+        requested = power_target(cpu, board)
+        if requested < self.watts:
+            self.set_limit(requested)
+        elif requested > self.watts:
+            if self.cool_since is None:
+                self.cool_since = now
+            elif now - self.cool_since >= 30:
+                self.set_limit(min(requested, self.watts + 1 if self.watts == 5 else 8))
+        else:
+            self.cool_since = None
+        if power_values() != self.values:
+            raise RuntimeError('CPU limits changed outside the quiet profile')
+        return [v / 1000000 for v in self.values[1:]]
+
+
 def notify(message):
     address = os.environ.get('NOTIFY_SOCKET')
     if not address:
@@ -77,6 +149,7 @@ class TargetDelay:
 def run():
     fan.check_machine()
     restore_active('restoration before startup')
+    restore_power()
     history = collections.deque(maxlen=30)
     board_history = collections.deque(maxlen=10)
     target_delay = TargetDelay()
@@ -90,6 +163,7 @@ def run():
     signal.signal(signal.SIGINT, interrupted)
     notify('READY=1\nWATCHDOG=1')
     try:
+        power = PowerProfile() if ADAPTIVE else None
         while True:
             data = fan.snapshot()
             temps = data['temperatures_c']
@@ -101,6 +175,8 @@ def run():
             filtered_board = statistics.mean(board_history)
             data['averaged_cpu_c'] = filtered_cpu
             data['averaged_board_c'] = filtered_board
+            if power:
+                data['package_limits_w'] = power.update(max(cpu, filtered_cpu), board, time.monotonic())
             flags = fan.read(0x03e8) if tick % 5 == 0 else None
             if session:
                 why = fan.unsafe(data)
@@ -120,6 +196,8 @@ def run():
                     desired = target_for(filtered_cpu, filtered_board)
                     if board >= 63:
                         desired = 5000
+                    if power:
+                        desired = min(desired, 3500)
                     selected = target_delay.select(
                         desired, target, time.monotonic(),
                         urgent=filtered_cpu >= 78 or board >= 63)
@@ -146,6 +224,8 @@ def run():
                         raise RuntimeError('Unexpected initial control mode: ' + hex(baseline))
                     session = uuid.uuid4().hex[:12]
                     target = target_for(filtered_cpu, filtered_board)
+                    if power:
+                        target = min(target, 3500)
                     state = {'id': session, 'kind': 'permanent', 'flags': baseline, 'manual_hi': fan.read(0x052e), 'manual_lo': fan.read(0x052f), 'rpm': target, 'unit': UNIT, 'timer': UNIT + '-no-expiry', 'restored': False}
                     fan.save_state(state)
                     fan.set_target(target)
@@ -163,6 +243,7 @@ def run():
         pass
     finally:
         restore_active()
+        restore_power()
         live('disabled; firmware control')
 
 
@@ -170,6 +251,7 @@ if __name__ == '__main__':
     fan.check_machine()
     if sys.argv[1:] == ['--restore']:
         restore_active('restoration after service termination')
+        restore_power()
     elif not sys.argv[1:]:
         run()
     else:

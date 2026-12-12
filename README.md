@@ -13,7 +13,7 @@ Verified on one i7-8550U machine running Ubuntu with kernels 6.8.0-151-generic a
 - Attempt to restore firmware control after timeout, a thermal event, process exit or watchdog termination.
 - Inspect actual RPM, temperature readings, active control and service logs.
 
-This software does not undervolt the CPU or change its performance or power limits. A loaded machine may still need its original fan speed. The quiet profile waits for suitable temperatures instead of holding a low fan speed while the machine overheats.
+The default profile leaves CPU settings unchanged. Neither profile changes voltage. A loaded machine may still need its original fan speed. The quiet profile waits for suitable temperatures instead of holding a low fan speed while the machine overheats.
 
 ## Requirements
 
@@ -76,6 +76,12 @@ A higher request must persist for 10 seconds before speed increases; a lower req
 
 Systemd monitors the controller with a 20-second watchdog. `ExecStopPost` restores firmware control after termination; failed controllers are retried after 30 seconds. Transient errors cannot permanently exhaust a start-rate limit. Session setup and read failures can be retried once; a hardware command that may already have written is never replayed automatically. Optional telemetry errors after confirmed restoration do not invalidate that restoration. This watchdog covers the controller process, not a frozen operating system.
 
+### Optional adaptive power profile
+
+For the tested Intel machine, set `Environment=MBXP_ADAPTIVE_POWER=1` under `[Service]` in a systemd override for `mbxp-fan-quiet.service`, then restart the service. This disables turbo and caps the requested fan speed at 3,500 RPM while the quiet profile controls it. Actual RPM can overshoot. Firmware can still run faster during startup, cooling or a safety fallback.
+
+The controller starts at 5/6 W (long/short package limits). It requests 5/6 W at CPU ≥72°C or board ≥61°C, 6/7 W at CPU ≥66°C or board ≥58°C, and otherwise up to 8/10 W. It uses the higher of current and averaged CPU temperatures. Limits fall immediately and rise one step after 30 seconds of cooler readings. Existing lower power caps are respected. This reduces peak performance. Stopping the service restores the saved settings after fan control returns to firmware. Remove the override to return to the default profile on subsequent starts.
+
 ### Timed fixed-speed mode
 
 First disable the persistent profile if it is running:
@@ -135,7 +141,7 @@ Hardware checks on December 9–10, 2026 included:
 
 Some lifecycle checks used a temporary CPU performance cap to keep thermal conditions controlled. That cap is not part of this software. The first direct RPM test also ran with stock CPU limits and fell back to firmware control during a temperature spike. Boot enablement was checked through systemd; an additional reboot after installation was not performed. High load, suspend/resume and long-term operation need further validation.
 
-Thirteen unit checks cover hardware opt-in, target selection and delays, cleanup ownership, sensor failure, restoration telemetry and the synchronized transport:
+Unit checks cover hardware opt-in, target selection and delays, cleanup ownership, sensor failure, restoration telemetry and the synchronized transport:
 
 ```sh
 python3 -m unittest discover -v
