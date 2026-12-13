@@ -122,6 +122,8 @@ Before removing any files, run `sudo mbxp-fan auto` and confirm firmware control
 
 ## Test results and limits
 
+The [December 13 benchmark archive](benchmarks/2026-12-13/README.md) includes compression scores, fan and temperature traces, CPU package energy measurements and the test conditions for each comparison.
+
 Codex reverse engineered the firmware, implemented the tool and ran remote hardware checks under the repository owner's direction. The December 9–10, 2026 checks covered one machine.
 
 - **3,000 RPM request.** The fan settled at 2,917–3,062 RPM from around 5,200 RPM. The first direct test with stock CPU limits returned to firmware control during a temperature spike.
