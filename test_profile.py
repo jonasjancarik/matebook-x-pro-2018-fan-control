@@ -6,6 +6,40 @@ from unittest.mock import patch
 import mbxp_fan_quiet as profile
 
 class QuietProfileChecks(unittest.TestCase):
+    def setUp(self):
+        settings = patch.multiple(profile, ADAPTIVE=False, ADAPTIVE_TURBO=False, BALANCED=False)
+        settings.start()
+        self.addCleanup(settings.stop)
+
+    @patch.object(profile, 'ADAPTIVE', True)
+    def test_balanced_curve_and_legacy_cap(self):
+        self.assertEqual(profile.profile_target([55], [63]), 3500)
+        with patch.object(profile, 'BALANCED', True):
+            for cpu, board, rpm in [(59, 57, 2700), (60, 55, 3000), (66, 55, 3500),
+                                    (72, 55, 4200), (79, 55, 5000), (55, 58, 3500),
+                                    (55, 61, 4200), (55, 63, 5000)]:
+                self.assertEqual(profile.profile_target([cpu], [board]), rpm)
+            self.assertEqual(profile.profile_target([55]*30, [50]*9+[63]), 5000)
+
+    @patch.object(profile, 'BALANCED', True)
+    @patch.object(profile, 'ADAPTIVE_TURBO', True)
+    def test_balanced_limits_keep_turbo_off(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / str(i) for i in range(3)]
+            original = [0, 15000000, 44000000]
+            for path, value in zip(paths, original):
+                path.write_text(str(value))
+            with patch.object(profile, 'LIMITS', paths), patch.object(
+                    profile, 'POWER_STATE', Path(directory) / 'power.json'), patch.object(profile.fan, 'log'):
+                power = profile.PowerProfile()
+                for now, cpu, board, limits in [(0, 55, 52, [6, 7]), (30, 55, 52, [8, 10]),
+                                                 (31, 55, 52, [8, 10]), (61, 55, 52, [10, 12]),
+                                                 (62, 66, 52, [8, 10]), (63, 55, 61, [6, 7])]:
+                    self.assertEqual(power.update(cpu, board, now), limits)
+                    self.assertEqual(profile.power_values()[0], 1)
+                profile.restore_power()
+                self.assertEqual(profile.power_values(), original)
+
     def test_untested_hardware_needs_an_explicit_opt_in(self):
         with tempfile.TemporaryDirectory() as directory:
             approval = Path(directory) / 'approval.json'

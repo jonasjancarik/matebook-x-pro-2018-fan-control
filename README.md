@@ -94,6 +94,20 @@ Limits fall immediately and rise one step after 30 seconds of cooler readings. E
 
 To switch back, run `sudo mbxp-fan auto` to stop the service and restore saved CPU settings. Remove the `MBXP_ADAPTIVE_POWER` and any `MBXP_ADAPTIVE_TURBO` lines with `sudo systemctl edit mbxp-fan-quiet.service` before enabling the service again.
 
+### Balanced profile
+
+For the persistent service, add `Environment=MBXP_BALANCED=1` under `[Service]` with `sudo systemctl edit mbxp-fan-quiet.service`. Restart the service to apply it. This setting takes precedence over both adaptive options, keeps Turbo off and allows higher cooling speeds. Timed sessions are unchanged.
+
+| CPU / board temperature | Long / short CPU limits | Fan target |
+| --- | --- | --- |
+| CPU below 60°C and board below 58°C | 10 / 12 W | 2,700 RPM |
+| CPU ≥60°C | 10 / 12 W | 3,000 RPM |
+| CPU ≥66°C or board ≥58°C | 8 / 10 W | 3,500 RPM |
+| CPU ≥72°C or board ≥61°C | 6 / 7 W | 4,200 RPM |
+| CPU ≥79°C or board ≥63°C | 6 / 7 W | 5,000 RPM |
+
+Read each column using the highest applicable row. Power limits use the current board reading and the higher of current and averaged CPU temperatures. Fan targets use the filtered temperatures described above, with an immediate increase at 63°C board temperature. The existing safety cutoffs take priority. The service starts at 6/7 W and requests at least 3,000 RPM on takeover before gradually slowing an already spinning fan. Check `quiet_profile.power_profile` in `sudo mbxp-fan status`. Set `MBXP_BALANCED=0` and restart to return to the previous profile.
+
 ## Safety and recovery
 
 Both modes attempt to return control to firmware if the CPU reaches 80°C, a monitored board sensor reaches 65°C, fan speed drops below 2,400 RPM, required sensor data fails or the EC unexpectedly changes mode or target. A timed session ends here. The persistent service can resume after cooling.

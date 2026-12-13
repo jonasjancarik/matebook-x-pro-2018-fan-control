@@ -16,7 +16,8 @@ UNIT = 'mbxp-fan-quiet'
 LIVE = fan.ROOT / 'permanent.json'
 
 
-ADAPTIVE = os.getenv('MBXP_ADAPTIVE_POWER') == '1'
+BALANCED = os.getenv('MBXP_BALANCED') == '1'
+ADAPTIVE = BALANCED or os.getenv('MBXP_ADAPTIVE_POWER') == '1'
 ADAPTIVE_TURBO = os.getenv('MBXP_ADAPTIVE_TURBO') == '1'
 POWER_STATE = fan.ROOT / 'power.json'
 LIMITS = (
@@ -52,11 +53,12 @@ def restore_power():
 
 
 def power_target(cpu, board):
+    low, medium, high = (6, 8, 10) if BALANCED else (5, 6, 8)
     if cpu >= 72 or board >= 61:
-        return 5
+        return low
     if cpu >= 66 or board >= 58:
-        return 6
-    return 8
+        return medium
+    return high
 
 
 class PowerProfile:
@@ -67,12 +69,12 @@ class PowerProfile:
         os.replace(temp, POWER_STATE)
         self.watts = None
         self.cool_since = None
-        self.set_limit(5)
+        self.set_limit(6 if BALANCED else 5)
 
     def set_limit(self, watts):
-        no_turbo = self.original[0] if ADAPTIVE_TURBO and watts == 8 else 1
+        no_turbo = self.original[0] if not BALANCED and ADAPTIVE_TURBO and watts == 8 else 1
         values = [no_turbo, min(self.original[1], watts * 1000000),
-                  min(self.original[2], (watts + (2 if watts == 8 else 1)) * 1000000)]
+                  min(self.original[2], (watts + (2 if watts >= 8 else 1)) * 1000000)]
         apply_power(values)
         self.watts = watts
         self.values = values
@@ -87,7 +89,7 @@ class PowerProfile:
             if self.cool_since is None:
                 self.cool_since = now
             elif now - self.cool_since >= 30:
-                self.set_limit(min(requested, self.watts + 1 if self.watts == 5 else 8))
+                self.set_limit(min(requested, 6 if self.watts == 5 else self.watts + 2))
         else:
             self.cool_since = None
         if power_values() != self.values:
@@ -124,10 +126,12 @@ def restore_active(reason='persistent profile stopped'):
 def target_for(cpu, board):
     if cpu >= 79 or board >= 63:
         return 5000
-    if cpu >= 76 or board >= 61:
+    if cpu >= (72 if BALANCED else 76) or board >= 61:
         return 4200
-    if cpu >= 72 or board >= 58:
+    if cpu >= (66 if BALANCED else 72) or board >= 58:
         return 3500
+    if BALANCED and cpu < 60:
+        return 2700
     return 3000
 
 
@@ -155,6 +159,13 @@ def curve_target(history, board_history):
     if board_history[-1] >= 63:
         return 5000
     return target_for(filtered(history), filtered(board_history))
+
+
+def profile_target(history, board_history):
+    target = curve_target(history, board_history)
+    if ADAPTIVE and not BALANCED:
+        return min(target, 3500)
+    return target
 
 
 @fan.acpi_debugger.persistent()
@@ -189,6 +200,7 @@ def run():
             data['averaged_cpu_c'] = filtered_cpu
             data['averaged_board_c'] = filtered_board
             if power:
+                data['power_profile'] = 'balanced' if BALANCED else 'adaptive'
                 data['package_limits_w'] = power.update(max(cpu, filtered_cpu), board, time.monotonic())
                 data['turbo_allowed'] = power.values[0] == 0
             # Check thermal limits before any potentially blocking diagnostic I/O.
@@ -218,9 +230,7 @@ def run():
                     target_delay = TargetDelay()
                     live('firmware control; waiting for temperatures to fall', data)
                 else:
-                    desired = curve_target(history, board_history)
-                    if power:
-                        desired = min(desired, 3500)
+                    desired = profile_target(history, board_history)
                     selected = target_delay.select(desired, target, time.monotonic())
                     if selected != target:
                         flags = fan.set_target(selected)
@@ -248,9 +258,7 @@ def run():
                         raise RuntimeError('Unexpected initial control mode: ' + hex(baseline))
                     session = uuid.uuid4().hex[:12]
                     speed = fan.SpeedCheck()
-                    target = curve_target(history, board_history)
-                    if power:
-                        target = min(target, 3500)
+                    target = max(3000, profile_target(history, board_history))
                     state = {'id': session, 'kind': 'permanent', 'flags': baseline, 'manual_hi': fan.read(0x052e), 'manual_lo': fan.read(0x052f), 'rpm': target, 'unit': UNIT, 'timer': UNIT + '-no-expiry', 'restored': False}
                     fan.save_state(state)
                     flags = fan.set_target(target)
