@@ -10,6 +10,29 @@ import mbxp_fan as fan
 
 
 class DebuggerProtocolChecks(unittest.TestCase):
+    def test_daemon_reuses_reader_and_reconnects_after_failed_read(self):
+        with patch.object(transport.os, 'open', side_effect=[71, 72]) as opened, \
+                patch.object(transport.os, 'close') as closed, \
+                patch.object(transport, '_send'), patch.object(transport.time, 'sleep'), \
+                patch.object(transport, '_reply', side_effect=['sync', 'one', 'two', TimeoutError(), 'sync', 'three']):
+            with transport.persistent():
+                for expected in ['one', 'two', 'three']:
+                    self.assertEqual(transport.evaluate('evaluate test', read_only=True), expected)
+                self.assertEqual(opened.call_count, 2)
+                closed.assert_called_once_with(71)
+            self.assertEqual(closed.call_count, 2)
+            closed.assert_called_with(72)
+
+    def test_daemon_discards_failed_write_session_before_recovery(self):
+        with patch.object(transport.os, 'open', side_effect=[71, 72]), \
+                patch.object(transport.os, 'close'), patch.object(transport, '_send') as send, \
+                patch.object(transport, '_reply', side_effect=['sync', TimeoutError(), 'sync', 'ok']):
+            with transport.persistent():
+                with self.assertRaises(transport.DebuggerError):
+                    transport.evaluate('evaluate write')
+                self.assertEqual(transport.evaluate('evaluate restore'), 'ok')
+            self.assertEqual([x.args[1] for x in send.call_args_list].count(b'evaluate write\n'), 1)
+
     def test_fragmented_startup_prompt_cannot_finish_the_command(self):
         client, server = socket.socketpair()
         fd = client.detach()

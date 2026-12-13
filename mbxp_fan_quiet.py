@@ -146,6 +146,7 @@ class TargetDelay:
         return current
 
 
+@fan.acpi_debugger.persistent()
 def run():
     fan.check_machine()
     restore_active('restoration before startup')
@@ -161,6 +162,7 @@ def run():
         raise InterruptedError('service stopped')
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
+    live('initializing')
     notify('READY=1\nWATCHDOG=1')
     try:
         power = PowerProfile() if ADAPTIVE else None
@@ -177,14 +179,23 @@ def run():
             data['averaged_board_c'] = filtered_board
             if power:
                 data['package_limits_w'] = power.update(max(cpu, filtered_cpu), board, time.monotonic())
-            flags = fan.read(0x03e8) if tick % 5 == 0 else None
+            # Check thermal limits before any potentially blocking diagnostic I/O.
+            why = fan.unsafe(data) if session else None
+            if tick % 5 == 0 and not why:
+                flags = fan.read(0x03e8)
+                actual_target = fan.word(0x052c)
+                checked = time.time()
+            data.update(flags=hex(flags), ec_target_rpm=actual_target, checked_at=checked)
             if session:
-                why = fan.unsafe(data)
-                if flags is not None and (flags & 3 != 2 or fan.word(0x052c) != target):
+                if not why and tick % 5 == 0 and (flags & 3 != 2 or actual_target != target):
                     why = 'firmware changed the control mode or requested speed'
                 if why:
                     fan.log('permanent-fallback', reason=why, **data)
                     restore_active('safety fallback: ' + why)
+                    flags = fan.read(0x03e8)
+                    actual_target = fan.word(0x052c)
+                    checked = time.time()
+                    data.update(flags=hex(flags), ec_target_rpm=actual_target, checked_at=checked)
                     session = None
                     target = None
                     cool_since = None
@@ -202,17 +213,20 @@ def run():
                         desired, target, time.monotonic(),
                         urgent=filtered_cpu >= 78 or board >= 63)
                     if selected != target:
-                        fan.set_target(selected)
+                        flags = fan.set_target(selected)
+                        checked = time.time()
                         target = selected
                         state = fan.load_state()
                         state['rpm'] = target
                         fan.save_state(state)
                         fan.log('permanent-target', target_rpm=target, **data)
+                    actual_target = target
+                    data.update(flags=hex(flags), ec_target_rpm=target, checked_at=checked)
                     live('quiet profile', data, target)
             else:
                 # Leave already quieter firmware operation alone. Resume after 30 cool seconds.
                 cool = filtered_cpu < 72 and board < 62 and data['rpm'] >= 3000
-                if flags is not None and flags & 3:
+                if tick % 5 == 0 and flags & 3:
                     raise RuntimeError('Another manual mode took control of the fan.')
                 if not cool:
                     cool_since = None
@@ -228,9 +242,12 @@ def run():
                         target = min(target, 3500)
                     state = {'id': session, 'kind': 'permanent', 'flags': baseline, 'manual_hi': fan.read(0x052e), 'manual_lo': fan.read(0x052f), 'rpm': target, 'unit': UNIT, 'timer': UNIT + '-no-expiry', 'restored': False}
                     fan.save_state(state)
-                    fan.set_target(target)
+                    flags = fan.set_target(target)
+                    checked = time.time()
                     target_delay = TargetDelay()
                     fan.log('permanent-started', target_rpm=target, **data)
+                    actual_target = target
+                    data.update(flags=hex(flags), ec_target_rpm=target, checked_at=checked)
                     live('quiet profile', data, target)
                 else:
                     live('firmware control; waiting for temperatures to fall', data)

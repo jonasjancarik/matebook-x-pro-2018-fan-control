@@ -1,4 +1,5 @@
 """Prompt-synchronized access with bounded userspace I/O to Linux's ACPI debugfs interface."""
+from contextlib import contextmanager
 import os
 import select
 import time
@@ -58,24 +59,59 @@ def _send(fd, data, timeout):
         sent += count
 
 
-def _evaluate(command):
-    fd = None
-    started = False
-    try:
-        fd = os.open(DEVICE, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
-        # A harmless predefined ACPI object identifies a fresh response even
-        # when the initial prompt was delayed, fragmented or lost at startup.
-        _send(fd, (SYNC + '\n').encode(), 2)
-        _reply(fd, b'Evaluating \\_REV\n', 2)
-        started = True
-        _send(fd, (command + '\n').encode(), 2)
-        method = command.split()[1]
-        return _reply(fd, ('Evaluating ' + method + '\n').encode(), 4)
-    except (OSError, RuntimeError) as exc:
-        raise DebuggerError(str(exc), command_started=started) from exc
-    finally:
+_session = None
+
+
+class Session:
+    def __init__(self):
+        self.fd = None
+
+    def close(self):
+        fd, self.fd = self.fd, None
         if fd is not None:
             os.close(fd)
+
+    def request(self, command):
+        started = False
+        stage = 'open'
+        try:
+            if self.fd is None:
+                self.fd = os.open(DEVICE, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+                stage = 'synchronize'
+                _send(self.fd, (SYNC + '\n').encode(), 1)
+                _reply(self.fd, b'Evaluating \\_REV\n', 1)
+            stage = 'send'
+            started = True
+            _send(self.fd, (command + '\n').encode(), 1)
+            stage = 'receive'
+            method = command.split()[1]
+            return _reply(self.fd, ('Evaluating ' + method + '\n').encode(), 2)
+        except BaseException as exc:
+            self.close()
+            if isinstance(exc, InterruptedError) or not isinstance(exc, (OSError, RuntimeError)):
+                raise
+            raise DebuggerError(f'{stage}: {exc}', command_started=started) from exc
+
+
+@contextmanager
+def persistent():
+    """Only the single-threaded profile daemon retains the exclusive reader."""
+    global _session
+    if _session is not None:
+        raise RuntimeError('Debugger session already active')
+    _session = Session()
+    try:
+        yield
+    finally:
+        session, _session = _session, None
+        session.close()
+
+
+def _evaluate(command):
+    if _session is not None:
+        return _session.request(command)
+    with persistent():
+        return _session.request(command)
 
 
 def evaluate(command, read_only=False):

@@ -117,6 +117,9 @@ The EC fan-control routine was located at image offset `0x93F4`. BIOS or EC upda
 
 ## ACPI transport reliability
 
+The persistent service keeps one exclusive debugger reader open across polls. Stop it with `sudo mbxp-fan auto` before using another ACPI debugger. While the service runs, `status` reads live RPM and temperatures from sysfs and gets the last verified mode and target from the service. After 15 seconds without verification it reports those fields as unavailable. Failed exchanges invalidate the session before retry or restoration. The thermal check takes priority over routine EC polling.
+
+
 The previous `acpidbg -b` transport intermittently returned an empty response or waited until its subprocess timed out. Its batch startup/flush logic is suspected to have contributed, but the root cause has not been conclusively isolated: a short 300-read comparison did not reproduce the timeout.
 
 The replacement explicitly synchronizes each serialized session instead of relying on that flush behavior. It first sends a read-only `evaluate \_REV` request and waits for the complete response prompt before sending the EC command. This prevents fragmented or delayed initial prompts from being mistaken for an EC response. It also handles temporary zero-length startup reads, observed in a naive direct prototype, within the transport's deadline.

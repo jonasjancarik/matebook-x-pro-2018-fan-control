@@ -136,8 +136,10 @@ def set_target(target):
     write(0x052f, target & 255)
     write(0x03e8, (flags & ~0x13) | 0x22)
     time.sleep(0.25)
-    if read(0x03e8) & 0x03 != 2 or word(0x052c) != target:
+    flags = read(0x03e8)
+    if flags & 0x03 != 2 or word(0x052c) != target:
         raise RuntimeError('Firmware did not confirm the requested fan speed.')
+    return flags
 
 
 def restore(session, reason='restoration'):
@@ -252,6 +254,17 @@ def automatic():
 
 
 def status():
+    profile = ROOT / 'permanent.json'
+    if subprocess.run(['systemctl', 'is-active', '--quiet', 'mbxp-fan-quiet.service']).returncode == 0:
+        data = json.loads(profile.read_text()) if profile.exists() else {}
+        age = time.time() - data.get('checked_at', 0)
+        fresh = 0 <= age < 15 and 'flags' in data
+        value = {'mode': data.get('phase') if fresh else 'waiting for fresh controller data',
+                 'flags': data.get('flags') if fresh else None,
+                 'target_rpm': data.get('ec_target_rpm') if fresh else None,
+                 'service': 'mbxp-fan-quiet', 'quiet_profile': data, **snapshot()}
+        print(json.dumps(value, ensure_ascii=False, indent=2))
+        return
     flags = read(0x03e8)
     state = load_state()
     owned = bool(state and not state.get('restored'))
