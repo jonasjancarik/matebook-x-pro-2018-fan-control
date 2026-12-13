@@ -1,46 +1,126 @@
 # Huawei MateBook X Pro 2018 fan control for Linux
 
-Experimental fan control for the **2018 Huawei MateBook X Pro, MACH-WX9, BIOS 1.37**. It writes to embedded controller (EC) memory through the Linux ACPI debugfs interface, using a reverse-engineered RPM-control mode. No BIOS flashing or additional kernel module is required.
+Set a fan speed for a limited time or let a systemd service adjust it as the laptop heats up. Both modes leave CPU settings alone by default. An optional power profile trades peak CPU performance for quieter operation.
 
-Verified on one i7-8550U machine running Ubuntu with kernels 6.8.0-151-generic and 6.8.0-155-generic. Other models and BIOS versions are untested; that does not mean they are incompatible. CLI messages and status output are in English.
+The tool uses a reverse-engineered RPM mode in the embedded controller (EC). It requires root access to the Linux ACPI debugger. No BIOS flash or extra kernel module is needed.
 
-**This changes the laptop's cooling.** The thermal guards and recovery mechanisms are software protections. They cannot recover from a completely frozen kernel or an unresponsive embedded controller. Long-term stability and acoustic noise levels have not been established.
+**Experimental.** Tested on one **MACH-WX9 with BIOS 1.37** (i7-8550U, Ubuntu, kernels `6.8.0-151-generic` and `6.8.0-155-generic`). The tool writes directly to EC memory. Other model and BIOS combinations are blocked by default because the same addresses may control something else. Software recovery depends on a responsive kernel and EC.
 
-## What works
+In one test the fan went from about 5,200 RPM to 2,917–3,062 RPM after a 3,000 RPM request. How long it can stay there depends on heat and workload. With stock CPU limits, a temperature spike triggered a return to firmware control. See [test results](#test-results-and-limits).
 
-- Request a fixed fan speed for a limited time.
-- Run a persistent quiet profile that adjusts the requested RPM with temperature.
-- Attempt to restore firmware control after timeout, a thermal event, process exit or watchdog termination.
-- Inspect actual RPM, temperature readings, active control and service logs.
+## Install and check your machine
 
-The default profile leaves CPU settings unchanged. Neither profile changes voltage. A loaded machine may still need its original fan speed. The quiet profile waits for suitable temperatures instead of holding a low fan speed while the machine overheats.
+You need Python 3, systemd and a kernel built with `CONFIG_ACPI_DEBUGGER=y` and `CONFIG_ACPI_DEBUGGER_USER=y`. Mount debugfs so root can access `/sys/kernel/debug/acpi/acpidbg`. The installer leaves mount settings alone. No third-party Python packages or userspace `acpidbg` executable are required.
 
-## Requirements
+The controller reads `/sys/bus/acpi/devices/INT3404:00/fan_speed_rpm` and requires the `x86_pkg_temp` and `pch_skylake` thermal zones. Secure Boot and kernel lockdown are untested. The test machine reported lockdown mode `none`.
 
-- Python 3 and systemd. The model and BIOS above are the only hardware combination tested so far.
-- Root access to `/sys/kernel/debug/acpi/acpidbg`.
-- A kernel built with `CONFIG_ACPI_DEBUGGER=y` and `CONFIG_ACPI_DEBUGGER_USER=y`, with debugfs mounted.
-- Access to the existing kernel ACPI debugger interface; no userspace `acpidbg` executable is needed.
+```sh
+git clone https://github.com/jonasjancarik/matebook-x-pro-2018-fan-control.git
+cd matebook-x-pro-2018-fan-control
+```
 
-The controller uses Python's standard-library I/O to talk directly to `/sys/kernel/debug/acpi/acpidbg`. The matching kernel's `acpidbg` utility is optional for manual diagnostics. If debugfs is not mounted, check your distribution's configuration; the installer does not change it.
-
-Secure Boot / lockdown compatibility has not been tested. Hardware verification used a kernel reporting lockdown mode `none`.
-
-## Install
-
-Read the code before granting it root access. Clone this repository, then run:
+Review the code before running it as root. Check the model, BIOS, tools, debugger availability, Python syntax and service definition without changing fan settings.
 
 ```sh
 sudo ./install.sh --check
+```
+
+If the check passes, install and read the current state. Installation starts no fan mode. If updating, run `sudo mbxp-fan auto` first to stop any active session. The installer backs up existing scripts under `/usr/local/lib/mbxp-fan/backups/`.
+
+```sh
 sudo ./install.sh
 sudo mbxp-fan status
 ```
 
-Installation alone starts no new fan mode. Existing active sessions must first be stopped with `sudo mbxp-fan auto`. When updating, the installer backs up existing scripts under `/usr/local/lib/mbxp-fan/backups/`.
+Look for `mode`, `rpm` (measured speed), `target_rpm` (requested speed) and `temperatures_c`. The installation check alone doesn't validate live sensor readings.
 
-### Other models and BIOS versions
+## Choose a mode
 
-A model name or BIOS version alone does not establish compatibility. The EC memory layout must match the [addresses documented below](#reverse-engineering-notes). Untested hardware is refused by default to avoid silently writing to unrelated registers, but it can be explicitly enabled:
+| Goal | Command | Duration |
+| --- | --- | --- |
+| Check a 3,000 RPM request without changing speed | `sudo mbxp-fan quiet --rpm 3000 --minutes 15 --dry-run` | One check |
+| Request a fixed speed | `sudo mbxp-fan quiet --rpm 3000 --minutes 15` | Up to 15 minutes |
+| Follow the [temperature curve](#temperature-curve) | `sudo mbxp-fan permanent` | Now and on subsequent boots |
+| Inspect the current state or recent events | `sudo mbxp-fan status` or `sudo mbxp-fan logs` | One report |
+| Stop either mode and disable boot startup | `sudo mbxp-fan auto` | Returns control to firmware |
+
+**To stop early**, run `sudo mbxp-fan auto` and check that the resulting mode is `firmware control`. Both modes run independently of your terminal.
+
+### Timed fixed speed
+
+Run the dry run in the table first. If the persistent service is active, stop it with `sudo mbxp-fan auto` before using either timed command.
+
+The allowed range is 3,000–6,000 RPM for 1–120 minutes. The controller refuses to start if the CPU is at least 75°C, any monitored board sensor is at least 60°C or the fan is below 2,800 RPM. A separate systemd timer schedules a backup restoration attempt 15 seconds after the requested duration.
+
+### Temperature curve
+
+When you run `sudo mbxp-fan permanent`, the service may initially report `firmware control; waiting for temperatures to fall`. It waits for 30 consecutive seconds with the CPU average below 72°C, the current board temperature below 62°C and the fan at or above 3,000 RPM. The current CPU temperature must also be below 75°C when it takes over. The same rules apply after a thermal fallback.
+
+The service averages up to 30 CPU readings and 10 board readings. Each board reading uses the hottest available SEN or PCH sensor. The highest matching row determines the default target.
+
+| CPU average / board average | Target |
+| --- | --- |
+| CPU below 72°C **and** board below 58°C | 3,000 RPM |
+| CPU at least 72°C **or** board at least 58°C | 3,500 RPM |
+| CPU at least 76°C **or** board at least 61°C | 4,200 RPM |
+| CPU at least 79°C **or** board at least 63°C | 5,000 RPM |
+
+The service waits 10 seconds before increasing speed and 20 seconds before decreasing it. A CPU average of 78°C or higher bypasses the increase delay. A current board reading of 63°C or higher immediately requests 5,000 RPM on the default curve.
+
+### Optional adaptive CPU power limits
+
+Enable this only if you want to trade peak performance for lower fan speeds. It disables Turbo Boost and caps the persistent service's requests at 3,500 RPM. Measured RPM can overshoot and firmware can still run the fan faster. **CPU limits apply even while the service waits for firmware to cool the machine.**
+
+On the tested Intel machine, run `sudo systemctl edit mbxp-fan-quiet.service` and add the following override.
+
+```ini
+[Service]
+Environment=MBXP_ADAPTIVE_POWER=1
+```
+
+If the service is running, apply the change with `sudo systemctl restart mbxp-fan-quiet.service`. Otherwise, enable it with `sudo mbxp-fan permanent`.
+
+The service starts at 5/6 W. It uses the higher of current and averaged CPU temperatures and the current board reading. The lowest applicable limits win.
+
+| Temperature | Long / short CPU package limits |
+| --- | --- |
+| CPU ≥72°C or board ≥61°C | 5 / 6 W |
+| CPU ≥66°C or board ≥58°C | 6 / 7 W |
+| Cooler readings | 8 / 10 W |
+
+Limits fall immediately and rise one step after 30 seconds of cooler readings. Existing lower caps are respected. Neither mode adjusts voltage.
+
+To switch back, run `sudo mbxp-fan auto` to stop the service and restore saved CPU settings. Remove the `MBXP_ADAPTIVE_POWER` line with `sudo systemctl edit mbxp-fan-quiet.service` before enabling the service again.
+
+## Safety and recovery
+
+Both modes attempt to return control to firmware if the CPU reaches 80°C, a monitored board sensor reaches 65°C, fan speed drops below 2,400 RPM, required sensor data fails or the EC unexpectedly changes mode or target. A timed session ends here. The persistent service can resume after cooling.
+
+Systemd monitors the persistent service with a 20-second watchdog. After termination, `ExecStopPost` attempts restoration. Systemd retries failed starts after 30 seconds. Stop the service with `sudo mbxp-fan auto` before using another ACPI debugger.
+
+Before removing any files, run `sudo mbxp-fan auto` and confirm firmware control. This leaves the installed files and backups in place under `/usr/local/bin/mbxp-fan`, `/usr/local/lib/mbxp-fan/` and `/etc/systemd/system/mbxp-fan-quiet.service`.
+
+## Test results and limits
+
+Codex reverse engineered the firmware, implemented the tool and ran remote hardware checks under the repository owner's direction. The December 9–10, 2026 checks covered one machine.
+
+- **3,000 RPM request.** The fan settled at 2,917–3,062 RPM from around 5,200 RPM. The first direct test with stock CPU limits returned to firmware control during a temperature spike.
+- **3,500 RPM request.** A six-minute timed run with temporary 8/10 W CPU limits and Turbo Boost disabled measured 3,483–3,558 RPM and 55–63°C CPU temperature after settling. The run expired normally and the CPU settings were restored.
+- **Recovery.** Timed expiry and forced termination restored firmware control. Suspending the controller with `SIGSTOP` triggered the watchdog, restored firmware control and restarted the service. Some checks used a temporary CPU performance cap.
+- **Persistent service.** The service accepted a 3,500 RPM target. Systemd confirmed that `auto` disabled boot startup and `permanent` enabled it again. A reboot after installation was not tested.
+- **ACPI reads.** On kernel `6.8.0-155-generic`, all 1,000 read requests succeeded. The slowest took 2.24 seconds including retries. All 12 status calls during the six-minute run succeeded.
+
+High load, suspend/resume and long-term stability need further testing. Acoustic noise levels haven't been measured.
+
+To run the unit tests locally, use the following command.
+
+```sh
+python3 -m unittest discover -v
+```
+
+## Other models and BIOS versions
+
+A model name or BIOS version alone does not establish compatibility. The EC memory layout must match the [addresses documented below](#reverse-engineering-notes). Untested hardware is refused by default to avoid silently writing to unrelated registers, but you can opt in after verifying the EC layout.
 
 ```sh
 sudo ./install.sh --check --allow-untested-hardware
@@ -49,61 +129,13 @@ sudo ./install.sh --allow-untested-hardware
 
 The check-only command changes no fan settings and records no approval. Installation records approval for the detected model/BIOS pair in `/etc/mbxp-fan/untested-hardware.json`, so subsequent commands and the boot service use the same choice. A different model or a BIOS update requires a new opt-in. The tool continues to warn that compatibility is unverified. This flag does not discover or adapt EC addresses.
 
-### Persistent quiet profile
-
-```sh
-sudo mbxp-fan permanent
-sudo mbxp-fan status
-sudo mbxp-fan logs
-```
-
-The profile is enabled for subsequent boots and runs independently of the terminal. Disable it, including boot startup, and return to firmware control with:
-
-```sh
-sudo mbxp-fan auto
-```
-
-The profile averages the latest 30 CPU readings and averages the last 10 readings of the hottest available SEN/PCH board sensor. At the higher levels, either temperature can raise the requested speed; the highest applicable level wins.
-
-| CPU average / board temperature | Requested minimum |
-| --- | --- |
-| CPU below 72°C **and** board below 58°C | 3,000 RPM |
-| CPU at least 72°C **or** board at least 58°C | 3,500 RPM |
-| CPU at least 76°C **or** board at least 61°C | 4,200 RPM |
-| CPU at least 79°C **or** board at least 63°C | 5,000 RPM |
-
-A higher request must persist for 10 seconds before speed increases; a lower request must persist for 20 seconds before speed decreases. A CPU average of at least 78°C bypasses the increase delay. An instantaneous board reading of at least 63°C requests 5,000 RPM immediately. At instantaneous CPU temperature ≥80°C, board temperature ≥65°C, RPM below 2,400, invalid sensor data or an unexpected control change, it restores firmware control. It can resume after 30 seconds with CPU average below 72°C and instantaneous board temperature below 62°C, provided instantaneous CPU temperature is below 75°C. It leaves firmware in control when the fan is already running below 3,000 RPM.
-
-Systemd monitors the controller with a 20-second watchdog. `ExecStopPost` restores firmware control after termination; failed controllers are retried after 30 seconds. Transient errors cannot permanently exhaust a start-rate limit. Session setup and read failures can be retried once; a hardware command that may already have written is never replayed automatically. Optional telemetry errors after confirmed restoration do not invalidate that restoration. This watchdog covers the controller process, not a frozen operating system.
-
-### Optional adaptive power profile
-
-For the tested Intel machine, set `Environment=MBXP_ADAPTIVE_POWER=1` under `[Service]` in a systemd override for `mbxp-fan-quiet.service`, then restart the service. This disables turbo and caps the requested fan speed at 3,500 RPM while the quiet profile controls it. Actual RPM can overshoot. Firmware can still run faster during startup, cooling or a safety fallback.
-
-The controller starts at 5/6 W (long/short package limits). It requests 5/6 W at CPU ≥72°C or board ≥61°C, 6/7 W at CPU ≥66°C or board ≥58°C, and otherwise up to 8/10 W. It uses the higher of current and averaged CPU temperatures. Limits fall immediately and rise one step after 30 seconds of cooler readings. Existing lower power caps are respected. This reduces peak performance. Stopping the service restores the saved settings after fan control returns to firmware. Remove the override to return to the default profile on subsequent starts.
-
-### Timed fixed-speed mode
-
-First disable the persistent profile if it is running:
-
-```sh
-sudo mbxp-fan auto
-sudo mbxp-fan quiet --rpm 3000 --minutes 15
-```
-
-Accepted ranges are 3,000–6,000 RPM and 1–120 minutes. `sudo mbxp-fan quiet --rpm 3000 --minutes 15 --dry-run` performs read-only preflight. Startup is refused at CPU temperature ≥75°C, board temperature ≥60°C or initial RPM below 2,800. The running thermal limits are the same as above. A separate host timer provides an additional restore attempt after the requested duration plus 15 seconds.
-
-## Stop using the tool
-
-Run `sudo mbxp-fan auto` before removing any installed files. This disables the persistent profile and restores firmware control, while retaining the installed scripts and backups. Installed paths are `/usr/local/bin/mbxp-fan`, `/usr/local/lib/mbxp-fan/` and `/etc/systemd/system/mbxp-fan-quiet.service`. Keep the library and any backups until restoration has been confirmed.
-
 ## Reverse-engineering notes
 
 The standard ACPI fan-set method `_FSL` is empty in the examined firmware. A legacy `SFNV` method did not change the measured fan speed. The working path was identified in the EC image distributed with BIOS 1.37, whose header contains `ITE EC-V14.4`.
 
 | EC address | Observed purpose |
 | --- | --- |
-| `0x03E8` | Control flags: bit 1 selects manual RPM control; bit 5 requests a new target |
+| `0x03E8` | Control flags: bit 1 selects manual RPM control. Bit 5 requests a new target |
 | `0x052E–0x052F` | Requested RPM, high byte first |
 | `0x052C–0x052D` | Active target copied by the EC |
 | `0x0530–0x0531` | Measured RPM |
@@ -111,46 +143,17 @@ The standard ACPI fan-set method `_FSL` is empty in the examined firmware. A leg
 | `0x0532` | Derived duty percentage, not a control command |
 | `0x0FC6–0x0FC7` | Current firmware-selected RPM target |
 
-The implementation invokes `\_SB.PCI0.LPCB.EC0.RRAM` and `WRAM` through the kernel debugger interface. Numeric arguments use an explicit `0x` prefix. Restoring the original `0x80` mode with bit 5 set makes the EC reload its current firmware target; the original manual input bytes are restored separately.
+The implementation invokes `\_SB.PCI0.LPCB.EC0.RRAM` and `WRAM` through the kernel debugger interface. Numeric arguments use an explicit `0x` prefix. Restoring the original `0x80` mode with bit 5 set makes the EC reload its current firmware target. The original manual input bytes are restored separately.
 
 The EC fan-control routine was located at image offset `0x93F4`. BIOS or EC updates can change these details. Matching ACPI method names alone do not prove that the underlying EC addresses are compatible.
 
 ## ACPI transport reliability
 
-The persistent service keeps one exclusive debugger reader open across polls. Stop it with `sudo mbxp-fan auto` before using another ACPI debugger. While the service runs, `status` reads live RPM and temperatures from sysfs and gets the last verified mode and target from the service. After 15 seconds without verification it reports those fields as unavailable. Failed exchanges invalidate the session before retry or restoration. The thermal check takes priority over routine EC polling.
+The persistent service keeps one exclusive debugger reader open across polls. While it runs, `status` reads live RPM and temperatures from sysfs and gets the last verified mode and target from the service. After 15 seconds without verification it reports those fields as unavailable. Thermal checks take priority over routine EC polling.
 
+The previous `acpidbg -b` transport sometimes returned an empty response or timed out. A 300-read comparison did not reproduce the timeout, so the cause remains uncertain.
 
-The previous `acpidbg -b` transport intermittently returned an empty response or waited until its subprocess timed out. Its batch startup/flush logic is suspected to have contributed, but the root cause has not been conclusively isolated: a short 300-read comparison did not reproduce the timeout.
-
-The replacement explicitly synchronizes each serialized session instead of relying on that flush behavior. It first sends a read-only `evaluate \_REV` request and waits for the complete response prompt before sending the EC command. This prevents fragmented or delayed initial prompts from being mistaken for an EC response. It also handles temporary zero-length startup reads, observed in a naive direct prototype, within the transport's deadline.
-
-A read or failed session setup may be retried once. However, if an error occurs after transmission of an EC write command has begun, its outcome remains ambiguous. Instead of replaying the write, the system initiates restoration/fallback.
-
-Userspace send and read waits have deadlines, but userspace timeouts alone cannot make kernel stalls safe.
-
-This change does not alter EC addresses, temperature cutoffs, or the fan curve.
-
-On the tested machine with kernel 6.8.0-155-generic, the synchronized backend completed 1,000 read requests with no failed requests. The maximum request duration was 2.24 seconds including retries. A subsequent six-minute 3,500 RPM run ended normally on its time limit: settled samples were 3,483–3,558 RPM and CPU temperature was 55–63°C. That run used temporary 8/10 W CPU limits with turbo disabled, which were then restored. Twelve separate CLI status calls during regulation also succeeded. These are limited-duration results, not proof that every future firmware/kernel stall is resolved.
-
-## Verification and limits
-
-Hardware checks on December 9–10, 2026 included:
-
-- A request for 3,000 RPM produced approximately 2,917–3,062 RPM after settling, from an initial speed around 5,200 RPM.
-- Timed expiration and forced controller termination restored firmware control.
-- The persistent profile accepted a 3,500 RPM target.
-- Deliberately suspending the verified controller process with SIGSTOP triggered the systemd watchdog; firmware control returned and the service restarted.
-- `auto` disabled the persistent profile and its boot startup; `permanent` enabled it again.
-
-Some lifecycle checks used a temporary CPU performance cap to keep thermal conditions controlled. That cap is not part of this software. The first direct RPM test also ran with stock CPU limits and fell back to firmware control during a temperature spike. Boot enablement was checked through systemd; an additional reboot after installation was not performed. High load, suspend/resume and long-term operation need further validation.
-
-Unit checks cover hardware opt-in, target selection and delays, cleanup ownership, sensor failure, restoration telemetry and the synchronized transport:
-
-```sh
-python3 -m unittest discover -v
-```
-
-The implementation and remote hardware checks were performed by a coding agent under the repository owner's direction. These results should not be read as broad hardware compatibility or long-term stability guarantees.
+Each new session sends a read-only `evaluate \_REV` request and waits for the complete response prompt before sending an EC command. This handles fragmented prompts and temporary zero-length startup reads. Failed exchanges invalidate the session. Setup and reads can be retried once. If a write may already have reached the EC, the controller attempts restoration without replaying the write.
 
 ## References
 
