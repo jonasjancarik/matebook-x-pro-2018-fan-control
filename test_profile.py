@@ -1,7 +1,6 @@
 import json
 import tempfile
 import unittest
-from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 import mbxp_fan_quiet as profile
@@ -77,11 +76,14 @@ class QuietProfileChecks(unittest.TestCase):
             profile.restore_active('test cleanup')
             restore.assert_called_once_with('test','test cleanup')
 
-    def test_missing_sensor_exits_through_restore(self):
+    @patch.object(profile, 'ADAPTIVE', False)
+    @patch.object(profile, 'restore_power')
+    def test_missing_sensor_exits_through_restore(self, restore_power):
         with patch.object(profile.fan,'check_machine'), patch.object(profile,'restore_active') as restore, patch.object(profile,'notify'), patch.object(profile,'live'), patch.object(profile.fan,'snapshot',side_effect=RuntimeError('sensor missing')), patch.object(profile.signal,'signal'):
             with self.assertRaisesRegex(RuntimeError,'sensor missing'):
                 profile.run()
             self.assertEqual(restore.call_count,2)
+            self.assertEqual(restore_power.call_count, 2)
             self.assertEqual(restore.call_args.args,())
 
 if __name__=='__main__':unittest.main()
