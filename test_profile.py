@@ -99,6 +99,39 @@ class QuietProfileChecks(unittest.TestCase):
                 profile.restore_power()
                 self.assertEqual(profile.power_values(), initial)
 
+    def test_turbo_is_opt_in_and_only_allowed_at_the_cool_tier(self):
+        for enabled, initial_flag in [(True, 0), (False, 0), (True, 1)]:
+            with self.subTest(enabled=enabled, initial_flag=initial_flag), tempfile.TemporaryDirectory() as directory:
+                paths = [Path(directory) / str(i) for i in range(3)]
+                original = [initial_flag, 15000000, 44000000]
+                for path, value in zip(paths, original):
+                    path.write_text(str(value))
+                with patch.object(profile, 'LIMITS', paths), patch.object(
+                        profile, 'POWER_STATE', Path(directory) / 'power.json'), patch.object(
+                        profile, 'ADAPTIVE_TURBO', enabled), patch.object(profile.fan, 'log'):
+                    controller = profile.PowerProfile()
+                    for now in (0, 30, 31):
+                        controller.update(61, 55, now)
+                        self.assertEqual(profile.power_values()[0], 1)
+                    controller.update(61, 55, 61)
+                    self.assertEqual(profile.power_values(), [initial_flag if enabled else 1, 8000000, 10000000])
+                    controller.update(66, 55, 62)
+                    self.assertEqual(profile.power_values(), [1, 6000000, 7000000])
+                    controller.update(61, 61, 63)
+                    self.assertEqual(profile.power_values(), [1, 5000000, 6000000])
+                    profile.restore_power()
+                    self.assertEqual(profile.power_values(), original)
+
+    def test_rejected_cap_prevents_enabling_turbo(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / str(i) for i in range(3)]
+            for path, value in zip(paths, [1, 5000000, 6000000]):
+                path.write_text(str(value))
+            with patch.object(profile, 'LIMITS', paths), patch.object(Path, 'write_text') as write:
+                with self.assertRaisesRegex(RuntimeError, 'CPU limit'):
+                    profile.apply_power([0, 8000000, 10000000])
+                write.assert_called_once_with('8000000')
+
     def test_hot_board_raises_speed_even_with_cool_cpu(self):
         self.assertEqual(profile.target_for(55, 63), 5000)
         self.assertEqual(profile.target_for(55, 61), 4200)

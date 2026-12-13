@@ -17,6 +17,7 @@ LIVE = fan.ROOT / 'permanent.json'
 
 
 ADAPTIVE = os.getenv('MBXP_ADAPTIVE_POWER') == '1'
+ADAPTIVE_TURBO = os.getenv('MBXP_ADAPTIVE_TURBO') == '1'
 POWER_STATE = fan.ROOT / 'power.json'
 LIMITS = (
     Path('/sys/devices/system/cpu/intel_pstate/no_turbo'),
@@ -30,9 +31,14 @@ def power_values():
 
 
 def apply_power(values):
-    for path, value in zip(LIMITS, values):
+    # Disable Turbo before tightening caps. Enable it only after both caps stick.
+    order = (0, 1, 2) if values[0] else (1, 2, 0)
+    for index in order:
+        path, value = LIMITS[index], values[index]
         if int(path.read_text()) != value:
             path.write_text(str(value))
+            if int(path.read_text()) != value:
+                raise RuntimeError('CPU limit did not match the request: ' + str(path))
     if power_values() != values:
         raise RuntimeError('CPU limits did not match the requested settings')
 
@@ -64,7 +70,8 @@ class PowerProfile:
         self.set_limit(5)
 
     def set_limit(self, watts):
-        values = [1, min(self.original[1], watts * 1000000),
+        no_turbo = self.original[0] if ADAPTIVE_TURBO and watts == 8 else 1
+        values = [no_turbo, min(self.original[1], watts * 1000000),
                   min(self.original[2], (watts + (2 if watts == 8 else 1)) * 1000000)]
         apply_power(values)
         self.watts = watts
@@ -183,6 +190,7 @@ def run():
             data['averaged_board_c'] = filtered_board
             if power:
                 data['package_limits_w'] = power.update(max(cpu, filtered_cpu), board, time.monotonic())
+                data['turbo_allowed'] = power.values[0] == 0
             # Check thermal limits before any potentially blocking diagnostic I/O.
             why = None
             if session:

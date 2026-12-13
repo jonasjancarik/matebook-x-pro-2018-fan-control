@@ -69,7 +69,7 @@ The service raises speed as soon as the curve calls for it. After 20 seconds of 
 
 ### Optional adaptive CPU power limits
 
-Enable this only if you want to trade peak performance for lower fan speeds. It disables Turbo Boost and caps the persistent service's requests at 3,500 RPM. Measured RPM can overshoot and firmware can still run the fan faster. **CPU limits apply even while the service waits for firmware to cool the machine.**
+Enable this only if you want to trade peak performance for lower fan speeds. It disables Turbo Boost by default and caps the persistent service's requests at 3,500 RPM. Measured RPM can overshoot and firmware can still run the fan faster. **CPU limits apply even while the service waits for firmware to cool the machine.**
 
 On the tested Intel machine, run `sudo systemctl edit mbxp-fan-quiet.service` and add the following override.
 
@@ -77,6 +77,8 @@ On the tested Intel machine, run `sudo systemctl edit mbxp-fan-quiet.service` an
 [Service]
 Environment=MBXP_ADAPTIVE_POWER=1
 ```
+
+To allow Turbo Boost at the 8/10 W tier, add `Environment=MBXP_ADAPTIVE_TURBO=1` under the same `[Service]` heading. This option requires adaptive power and leaves Turbo disabled if it was already disabled before the service started. At the 5/6 W and 6/7 W tiers the controller always disables Turbo. Check `quiet_profile.turbo_allowed` in `sudo mbxp-fan status` for the current permission. Actual CPU frequency depends on load and available power.
 
 If the service is running, apply the change with `sudo systemctl restart mbxp-fan-quiet.service`. Otherwise, enable it with `sudo mbxp-fan permanent`.
 
@@ -90,7 +92,7 @@ The service starts at 5/6 W. It uses the higher of current and averaged CPU temp
 
 Limits fall immediately and rise one step after 30 seconds of cooler readings. Existing lower caps are respected. Neither mode adjusts voltage.
 
-To switch back, run `sudo mbxp-fan auto` to stop the service and restore saved CPU settings. Remove the `MBXP_ADAPTIVE_POWER` line with `sudo systemctl edit mbxp-fan-quiet.service` before enabling the service again.
+To switch back, run `sudo mbxp-fan auto` to stop the service and restore saved CPU settings. Remove the `MBXP_ADAPTIVE_POWER` and any `MBXP_ADAPTIVE_TURBO` lines with `sudo systemctl edit mbxp-fan-quiet.service` before enabling the service again.
 
 ## Safety and recovery
 
