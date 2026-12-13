@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Persistent quiet profile, with firmware fallback and systemd watchdog."""
+"""Adaptive fan profile, with firmware fallback and systemd watchdog."""
 import collections
 import json
 import os
@@ -16,9 +16,6 @@ UNIT = 'mbxp-fan-quiet'
 LIVE = fan.ROOT / 'permanent.json'
 
 
-BALANCED = os.getenv('MBXP_BALANCED') == '1'
-ADAPTIVE = BALANCED or os.getenv('MBXP_ADAPTIVE_POWER') == '1'
-ADAPTIVE_TURBO = os.getenv('MBXP_ADAPTIVE_TURBO') == '1'
 POWER_STATE = fan.ROOT / 'power.json'
 LIMITS = (
     Path('/sys/devices/system/cpu/intel_pstate/no_turbo'),
@@ -53,12 +50,11 @@ def restore_power():
 
 
 def power_target(cpu, board):
-    low, medium, high = (6, 8, 10) if BALANCED else (5, 6, 8)
     if cpu >= 72 or board >= 61:
-        return low
+        return 6
     if cpu >= 66 or board >= 58:
-        return medium
-    return high
+        return 8
+    return 10
 
 
 class PowerProfile:
@@ -69,11 +65,10 @@ class PowerProfile:
         os.replace(temp, POWER_STATE)
         self.watts = None
         self.cool_since = None
-        self.set_limit(6 if BALANCED else 5)
+        self.set_limit(6)
 
     def set_limit(self, watts):
-        no_turbo = self.original[0] if not BALANCED and ADAPTIVE_TURBO and watts == 8 else 1
-        values = [no_turbo, min(self.original[1], watts * 1000000),
+        values = [1, min(self.original[1], watts * 1000000),
                   min(self.original[2], (watts + (2 if watts >= 8 else 1)) * 1000000)]
         apply_power(values)
         self.watts = watts
@@ -89,11 +84,11 @@ class PowerProfile:
             if self.cool_since is None:
                 self.cool_since = now
             elif now - self.cool_since >= 30:
-                self.set_limit(min(requested, 6 if self.watts == 5 else self.watts + 2))
+                self.set_limit(min(requested, self.watts + 2))
         else:
             self.cool_since = None
         if power_values() != self.values:
-            raise RuntimeError('CPU limits changed outside the quiet profile')
+            raise RuntimeError('CPU limits changed outside the adaptive profile')
         return [v / 1000000 for v in self.values[1:]]
 
 
@@ -126,11 +121,11 @@ def restore_active(reason='persistent profile stopped'):
 def target_for(cpu, board):
     if cpu >= 79 or board >= 63:
         return 5000
-    if cpu >= (72 if BALANCED else 76) or board >= 61:
+    if cpu >= 72 or board >= 61:
         return 4200
-    if cpu >= (66 if BALANCED else 72) or board >= 58:
+    if cpu >= 66 or board >= 58:
         return 3500
-    if BALANCED and cpu < 60:
+    if cpu < 60:
         return 2700
     return 3000
 
@@ -161,13 +156,6 @@ def curve_target(history, board_history):
     return target_for(filtered(history), filtered(board_history))
 
 
-def profile_target(history, board_history):
-    target = curve_target(history, board_history)
-    if ADAPTIVE and not BALANCED:
-        return min(target, 3500)
-    return target
-
-
 @fan.acpi_debugger.persistent()
 def run():
     fan.check_machine()
@@ -185,9 +173,8 @@ def run():
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     live('initializing')
-    notify('READY=1\nWATCHDOG=1')
     try:
-        power = PowerProfile() if ADAPTIVE else None
+        power = None if fan.NO_POWER_LIMIT.exists() else PowerProfile()
         while True:
             data = fan.snapshot()
             temps = data['temperatures_c']
@@ -199,8 +186,8 @@ def run():
             filtered_board = statistics.mean(board_history)
             data['averaged_cpu_c'] = filtered_cpu
             data['averaged_board_c'] = filtered_board
+            data['power_limits_enabled'] = power is not None
             if power:
-                data['power_profile'] = 'balanced' if BALANCED else 'adaptive'
                 data['package_limits_w'] = power.update(max(cpu, filtered_cpu), board, time.monotonic())
                 data['turbo_allowed'] = power.values[0] == 0
             # Check thermal limits before any potentially blocking diagnostic I/O.
@@ -216,7 +203,7 @@ def run():
                 if not why and tick % 5 == 0 and (flags & 3 != 2 or actual_target != target):
                     why = 'firmware changed the control mode or requested speed'
                 if why:
-                    fan.log('permanent-fallback', reason=why, **data)
+                    fan.log('adaptive-fallback', reason=why, **data)
                     restore_active('safety fallback: ' + why)
                     flags = fan.read(0x03e8)
                     actual_target = fan.word(0x052c)
@@ -230,7 +217,7 @@ def run():
                     target_delay = TargetDelay()
                     live('firmware control; waiting for temperatures to fall', data)
                 else:
-                    desired = profile_target(history, board_history)
+                    desired = curve_target(history, board_history)
                     selected = target_delay.select(desired, target, time.monotonic())
                     if selected != target:
                         flags = fan.set_target(selected)
@@ -239,10 +226,10 @@ def run():
                         state = fan.load_state()
                         state['rpm'] = target
                         fan.save_state(state)
-                        fan.log('permanent-target', target_rpm=target, **data)
+                        fan.log('adaptive-target', target_rpm=target, **data)
                     actual_target = target
                     data.update(flags=hex(flags), ec_target_rpm=target, checked_at=checked)
-                    live('quiet profile', data, target)
+                    live('adaptive', data, target)
             else:
                 # Leave already quieter firmware operation alone. Resume after 30 cool seconds.
                 cool = filtered_cpu < 72 and board < 62 and data['rpm'] >= 3000
@@ -258,21 +245,21 @@ def run():
                         raise RuntimeError('Unexpected initial control mode: ' + hex(baseline))
                     session = uuid.uuid4().hex[:12]
                     speed = fan.SpeedCheck()
-                    target = max(3000, profile_target(history, board_history))
+                    target = max(3000, curve_target(history, board_history))
                     state = {'id': session, 'kind': 'permanent', 'flags': baseline, 'manual_hi': fan.read(0x052e), 'manual_lo': fan.read(0x052f), 'rpm': target, 'unit': UNIT, 'timer': UNIT + '-no-expiry', 'restored': False}
                     fan.save_state(state)
                     flags = fan.set_target(target)
                     checked = time.time()
                     target_delay = TargetDelay()
-                    fan.log('permanent-started', target_rpm=target, **data)
+                    fan.log('adaptive-started', target_rpm=target, **data)
                     actual_target = target
                     data.update(flags=hex(flags), ec_target_rpm=target, checked_at=checked)
-                    live('quiet profile', data, target)
+                    live('adaptive', data, target)
                 else:
                     live('firmware control; waiting for temperatures to fall', data)
             if tick % 15 == 0:
-                fan.log('permanent-sample', phase='quiet' if session else 'firmware', target_rpm=target, **data)
-            notify('WATCHDOG=1')
+                fan.log('adaptive-sample', phase='adaptive' if session else 'firmware', target_rpm=target, **data)
+            notify('READY=1\nWATCHDOG=1' if tick == 0 else 'WATCHDOG=1')
             tick += 1
             time.sleep(1)
     except InterruptedError:

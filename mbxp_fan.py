@@ -208,7 +208,7 @@ def run_session(session):
         if current_flags & ~0x20 != state['flags']:
             raise RuntimeError('Control mode changed after preflight: ' + hex(current_flags))
         set_target(state['rpm'])
-        log('quiet-started', target_rpm=state['rpm'], minutes=state['minutes'], **data)
+        log('manual-started', target_rpm=state['rpm'], minutes=state['minutes'], **data)
         tick = 0
         speed = SpeedCheck()
         while time.time() < state['deadline']:
@@ -221,26 +221,26 @@ def run_session(session):
             if tick % 5 == 0:
                 if read(0x03e8) & 0x03 != 2 or word(0x052c) != state['rpm']:
                     raise RuntimeError('Firmware changed the control mode; restoring firmware control.')
-                log('quiet-sample', **data)
+                log('manual-sample', **data)
             tick += 1
             time.sleep(1)
     except (Exception, KeyboardInterrupt) as exc:
         reason = str(exc)
-        log('quiet-ended', reason=reason)
+        log('manual-ended', reason=reason)
     finally:
         restore(session, reason)
 
 
-def quiet(args):
-    if subprocess.run(['systemctl', 'is-active', '--quiet', 'mbxp-fan-quiet.service']).returncode == 0:
-        raise RuntimeError('The persistent profile is running. Run sudo mbxp-fan auto first.')
+def manual(args):
+    if subprocess.run(['systemctl', 'is-active', '--quiet', PROFILE]).returncode == 0:
+        raise RuntimeError('Adaptive mode is running. Run sudo mbxp-fan factory first.')
     if not 3000 <= args.rpm <= 6000 or not 1 <= args.minutes <= 120:
         raise RuntimeError('Allowed range: 3000-6000 RPM, 1-120 minutes.')
     with (ROOT / 'launch.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         previous = load_state()
         if previous and not previous.get('restored'):
-            raise RuntimeError('A fan session is running or awaiting restoration. Run sudo mbxp-fan auto first.')
+            raise RuntimeError('A fan session is running or awaiting restoration. Run sudo mbxp-fan factory first.')
         flags = read(0x03e8) & ~0x20
         if flags != 0x80:
             raise RuntimeError('Unexpected initial control mode; no writes will be performed.')
@@ -252,7 +252,7 @@ def quiet(args):
             log('dry-run-passed', target_rpm=args.rpm, minutes=args.minutes, **data)
             return
         session = uuid.uuid4().hex[:12]
-        state = {'id': session, 'flags': flags, 'manual_hi': read(0x052e), 'manual_lo': read(0x052f), 'rpm': args.rpm, 'minutes': args.minutes, 'deadline': time.time() + args.minutes * 60, 'unit': 'mbxp-fan-quiet-' + session, 'timer': 'mbxp-fan-rollback-' + session, 'restored': False}
+        state = {'id': session, 'flags': flags, 'manual_hi': read(0x052e), 'manual_lo': read(0x052f), 'rpm': args.rpm, 'minutes': args.minutes, 'deadline': time.time() + args.minutes * 60, 'unit': 'mbxp-fan-manual-' + session, 'timer': 'mbxp-fan-rollback-' + session, 'restored': False}
         save_state(state)
         try:
             command(['systemd-run', '--quiet', '--collect', '--unit=' + state['timer'], '--on-active=%ds' % (args.minutes * 60 + 15), '--timer-property=AccuracySec=1s', '/usr/bin/python3', str(SCRIPT), '_restore', '--session', session])
@@ -260,11 +260,12 @@ def quiet(args):
         except Exception:
             restore(session, 'service startup failed')
             raise
-        print('Quiet mode started: %d RPM for up to %d minutes. Thermal protection may restore firmware control earlier.' % (args.rpm, args.minutes))
+        print('Manual mode started at %d RPM for up to %d minutes. Thermal protection may restore firmware control earlier.' % (args.rpm, args.minutes))
 
 
 RESUME = ROOT / 'resume-profile'
 PROFILE = 'mbxp-fan-quiet.service'
+NO_POWER_LIMIT = Path('/etc/mbxp-fan/no-power-limit')
 
 
 def prepare_sleep():
@@ -284,59 +285,79 @@ def resume():
         command(['systemctl', '--no-block', 'start', PROFILE])
 
 
-def automatic():
+def stop_control():
     RESUME.unlink(missing_ok=True)
     if Path('/etc/systemd/system/mbxp-fan-quiet.service').exists():
-        command(['systemctl', 'disable', '--now', 'mbxp-fan-quiet.service'], stdout=subprocess.DEVNULL)
+        command(['systemctl', 'disable', '--now', PROFILE], stdout=subprocess.DEVNULL)
     state = load_state()
     if state and not state.get('restored'):
         subprocess.run(['systemctl', 'stop', state['unit']], check=False)
         restore(state['id'], 'firmware control requested by the user')
+
+
+def adaptive(no_power_limit):
+    active = subprocess.run(['systemctl', 'is-active', '--quiet', PROFILE]).returncode == 0
+    changed = NO_POWER_LIMIT.exists() != no_power_limit
+    if not active:
+        stop_control()
+    if changed:
+        if no_power_limit:
+            NO_POWER_LIMIT.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+            NO_POWER_LIMIT.touch()
+        else:
+            NO_POWER_LIMIT.unlink()
+    if active and changed:
+        # Stop restores the saved CPU settings before the new profile starts.
+        command(['systemctl', 'restart', PROFILE])
+    command(['systemctl', 'enable', '--now', PROFILE])
     status()
 
 
 def status():
     profile = ROOT / 'permanent.json'
-    if subprocess.run(['systemctl', 'is-active', '--quiet', 'mbxp-fan-quiet.service']).returncode == 0:
+    if subprocess.run(['systemctl', 'is-active', '--quiet', PROFILE]).returncode == 0:
         data = json.loads(profile.read_text()) if profile.exists() else {}
         age = time.time() - data.get('checked_at', 0)
         fresh = 0 <= age < 15 and 'flags' in data
-        value = {'mode': data.get('phase') if fresh else 'waiting for fresh controller data',
+        value = {'mode': 'adaptive', 'phase': data.get('phase') if fresh else 'waiting for fresh controller data',
                  'flags': data.get('flags') if fresh else None,
                  'target_rpm': data.get('ec_target_rpm') if fresh else None,
-                 'service': 'mbxp-fan-quiet', 'quiet_profile': data, **snapshot()}
+                 'service': 'mbxp-fan-quiet', 'adaptive_profile': data, **snapshot()}
         print(json.dumps(value, ensure_ascii=False, indent=2))
         return
     flags = read(0x03e8)
     state = load_state()
     owned = bool(state and not state.get('restored'))
-    mode = 'quiet mode' if owned and flags & 3 == 2 else ('firmware control' if flags & 3 == 0 else 'another manual mode')
+    mode = 'factory' if flags & 3 == 0 else 'another manual mode'
+    if owned and flags & 3 == 2:
+        mode = 'adaptive' if state.get('kind') == 'permanent' else 'manual'
     value = {'mode': mode, 'flags': hex(flags), 'target_rpm': word(0x052c), **snapshot()}
     if owned:
         value['service'] = state['unit']
         if state.get('kind') != 'permanent':
             value['remaining_seconds'] = max(0, round(state['deadline'] - time.time()))
-    profile = ROOT / 'permanent.json'
-    if profile.exists():
-        value['quiet_profile'] = json.loads(profile.read_text())
     if state and not owned:
         value['last_end_reason'] = state.get('reason')
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Timed or persistent quiet fan control for the MateBook X Pro.')
-    sub = parser.add_subparsers(dest='action', required=True)
+    parser = argparse.ArgumentParser(description='Fan control for the MateBook X Pro.')
+    sub = parser.add_subparsers(dest='action', required=True, metavar='COMMAND')
     sub.add_parser('_sleep')
     sub.add_parser('_resume')
-    sub.add_parser('status')
-    sub.add_parser('auto')
-    sub.add_parser('logs')
-    sub.add_parser('permanent')
-    q = sub.add_parser('quiet')
-    q.add_argument('--rpm', type=int, default=3000)
-    q.add_argument('--minutes', type=int, default=15)
-    q.add_argument('--dry-run', action='store_true')
+    sub.add_parser('status', help='Show the current mode, fan speed and temperatures')
+    sub.add_parser('factory', help='Restore firmware control and disable adaptive startup')
+    sub.add_parser('auto')  # Keep older recovery commands working.
+    sub.add_parser('logs', help='Show recent controller events')
+    a = sub.add_parser('adaptive', help='Follow the temperature curve now and at boot',
+                       description='Adjust the fan and CPU limits now and at boot.')
+    a.add_argument('--no-power-limit', action='store_true',
+                   help='Adjust the fan only, leaving CPU power limits and Turbo unchanged')
+    q = sub.add_parser('manual', help='Request a fixed fan speed for a limited time')
+    q.add_argument('--rpm', type=int, default=3000, help='3000–6000 RPM (default 3000)')
+    q.add_argument('--minutes', type=int, default=15, help='1–120 minutes (default 15)')
+    q.add_argument('--dry-run', action='store_true', help='Check settings without writing to the EC')
     for action in ['_run', '_restore']:
         p = sub.add_parser(action)
         p.add_argument('--session', required=True)
@@ -344,18 +365,16 @@ def main():
     check_machine()
     if args.action == '_sleep': prepare_sleep()
     elif args.action == '_resume': resume()
-    elif args.action == 'quiet': quiet(args)
-    elif args.action == 'auto': automatic()
-    elif args.action == 'permanent':
-        if subprocess.run(['systemctl', 'is-active', '--quiet', 'mbxp-fan-quiet.service']).returncode != 0:
-            automatic()
-            command(['systemctl', 'enable', '--now', 'mbxp-fan-quiet.service'])
+    elif args.action == 'manual': manual(args)
+    elif args.action in ('factory', 'auto'):
+        stop_control()
         status()
+    elif args.action == 'adaptive': adaptive(args.no_power_limit)
     elif args.action == 'status': status()
     elif args.action == 'logs':
         state = load_state()
-        if subprocess.run(['systemctl', 'is-active', '--quiet', 'mbxp-fan-quiet.service']).returncode == 0:
-            command(['journalctl', '-u', 'mbxp-fan-quiet.service', '-n', '50', '--no-pager', '-o', 'cat'])
+        if subprocess.run(['systemctl', 'is-active', '--quiet', PROFILE]).returncode == 0:
+            command(['journalctl', '-u', PROFILE, '-n', '50', '--no-pager', '-o', 'cat'])
         elif state:
             command(['journalctl', '-u', state['unit'], '-n', '50', '--no-pager', '-o', 'cat'])
         else:

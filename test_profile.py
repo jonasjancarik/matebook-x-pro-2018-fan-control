@@ -5,25 +5,72 @@ from pathlib import Path
 from unittest.mock import patch
 import mbxp_fan_quiet as profile
 
-class QuietProfileChecks(unittest.TestCase):
-    def setUp(self):
-        settings = patch.multiple(profile, ADAPTIVE=False, ADAPTIVE_TURBO=False, BALANCED=False)
-        settings.start()
-        self.addCleanup(settings.stop)
+class AdaptiveProfileChecks(unittest.TestCase):
+    def test_adaptive_curve(self):
+        for cpu, board, rpm in [(59, 57, 2700), (60, 55, 3000), (66, 55, 3500),
+                                (72, 55, 4200), (79, 55, 5000), (55, 58, 3500),
+                                (55, 61, 4200), (55, 63, 5000)]:
+            self.assertEqual(profile.curve_target([cpu], [board]), rpm)
+        self.assertEqual(profile.curve_target([55]*30, [50]*9+[63]), 5000)
 
-    @patch.object(profile, 'ADAPTIVE', True)
-    def test_balanced_curve_and_legacy_cap(self):
-        self.assertEqual(profile.profile_target([55], [63]), 3500)
-        with patch.object(profile, 'BALANCED', True):
-            for cpu, board, rpm in [(59, 57, 2700), (60, 55, 3000), (66, 55, 3500),
-                                    (72, 55, 4200), (79, 55, 5000), (55, 58, 3500),
-                                    (55, 61, 4200), (55, 63, 5000)]:
-                self.assertEqual(profile.profile_target([cpu], [board]), rpm)
-            self.assertEqual(profile.profile_target([55]*30, [50]*9+[63]), 5000)
+    def test_adaptive_switch_is_persistent_and_idempotent(self):
+        fan = profile.fan
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                fan, 'NO_POWER_LIMIT', Path(directory)/'config'/'no-power-limit'), patch.object(
+                fan.subprocess, 'run') as active, patch.object(fan, 'command') as cmd, patch.object(
+                fan, 'status'), patch.object(fan, 'check_machine'), patch.object(fan, 'stop_control') as stop:
+            active.return_value.returncode = 3
+            with patch('sys.argv', ['mbxp-fan', 'adaptive', '--no-power-limit']):
+                fan.main()
+                self.assertTrue(fan.NO_POWER_LIMIT.exists())
+                stop.assert_called_once()
+                cmd.assert_called_once_with(['systemctl', 'enable', '--now', fan.PROFILE])
+                active.return_value.returncode = 0
+                cmd.reset_mock()
+                fan.main()
+                cmd.assert_called_once_with(['systemctl', 'enable', '--now', fan.PROFILE])
+            with patch('sys.argv', ['mbxp-fan', 'adaptive']):
+                fan.main()
+                self.assertFalse(fan.NO_POWER_LIMIT.exists())
+                cmd.assert_any_call(['systemctl', 'restart', fan.PROFILE])
 
-    @patch.object(profile, 'BALANCED', True)
-    @patch.object(profile, 'ADAPTIVE_TURBO', True)
-    def test_balanced_limits_keep_turbo_off(self):
+    def test_factory_and_old_recovery_command(self):
+        fan = profile.fan
+        for action in ('factory', 'auto'):
+            with patch('sys.argv', ['mbxp-fan', action]), patch.object(
+                    fan, 'check_machine'), patch.object(fan, 'stop_control') as stop, patch.object(fan, 'status'):
+                fan.main()
+                stop.assert_called_once()
+
+    def test_manual_dry_run(self):
+        fan = profile.fan
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                fan, 'ROOT', Path(directory)), patch('sys.argv', ['mbxp-fan', 'manual', '--dry-run']), patch.object(
+                fan, 'check_machine'), patch.object(fan.subprocess, 'run') as active, patch.object(
+                fan, 'load_state', return_value=None), patch.object(fan, 'read', return_value=128), patch.object(
+                fan, 'snapshot', return_value={'rpm':3100,'temperatures_c':{'x86_pkg_temp':55}}), patch.object(
+                fan, 'log') as log, patch.object(fan, 'command') as cmd, patch.object(fan, 'write') as write:
+            active.return_value.returncode = 3
+            fan.main()
+            self.assertEqual(log.call_args.args[0], 'dry-run-passed')
+            cmd.assert_not_called()
+            write.assert_not_called()
+
+    def test_adaptive_respects_existing_lower_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / str(i) for i in range(3)]
+            original = [1, 7000000, 9000000]
+            for path, value in zip(paths, original):
+                path.write_text(str(value))
+            with patch.object(profile, 'LIMITS', paths), patch.object(
+                    profile, 'POWER_STATE', Path(directory) / 'power.json'), patch.object(profile.fan, 'log'):
+                power = profile.PowerProfile()
+                power.set_limit(10)
+                self.assertEqual(profile.power_values(), original)
+                profile.restore_power()
+                self.assertEqual(profile.power_values(), original)
+
+    def test_adaptive_limits_keep_turbo_off(self):
         with tempfile.TemporaryDirectory() as directory:
             paths = [Path(directory) / str(i) for i in range(3)]
             original = [0, 15000000, 44000000]
@@ -70,7 +117,7 @@ class QuietProfileChecks(unittest.TestCase):
     def test_recent_heat_and_sustained_heat(self):
         curve = profile.curve_target
         self.assertEqual(curve([55]*27 + [77]*3, [50]*10), 4200)
-        self.assertEqual(curve([77]*27 + [55]*3, [50]*10), 3500)
+        self.assertEqual(curve([77]*27 + [55]*3, [50]*10), 4200)
         self.assertEqual(curve([55]*30, [50]*9 + [63]), 5000)
         self.assertEqual(curve([55]*29 + [79], [50]*10), 3000)
 
@@ -117,45 +164,6 @@ class QuietProfileChecks(unittest.TestCase):
                 profile.fan.restore('test')
                 self.assertTrue(save.call_args.args[0]['restored'])
 
-    def test_power_recovers_gradually_and_restores_original_limits(self):
-        with tempfile.TemporaryDirectory() as directory:
-            paths = [Path(directory) / str(i) for i in range(3)]
-            initial = [0, 15000000, 44000000]
-            for path, value in zip(paths, initial):
-                path.write_text(str(value))
-            with patch.object(profile, 'LIMITS', paths), patch.object(profile, 'POWER_STATE', Path(directory) / 'power.json'), patch.object(profile.fan, 'log'):
-                controller = profile.PowerProfile()
-                self.assertEqual(controller.update(61, 55, 0), [5, 6])
-                self.assertEqual(controller.update(61, 55, 30), [6, 7])
-                controller.update(61, 55, 31)
-                self.assertEqual(controller.update(61, 55, 61), [8, 10])
-                self.assertEqual(controller.update(61, 61, 62), [5, 6])
-                profile.restore_power()
-                self.assertEqual(profile.power_values(), initial)
-
-    def test_turbo_is_opt_in_and_only_allowed_at_the_cool_tier(self):
-        for enabled, initial_flag in [(True, 0), (False, 0), (True, 1)]:
-            with self.subTest(enabled=enabled, initial_flag=initial_flag), tempfile.TemporaryDirectory() as directory:
-                paths = [Path(directory) / str(i) for i in range(3)]
-                original = [initial_flag, 15000000, 44000000]
-                for path, value in zip(paths, original):
-                    path.write_text(str(value))
-                with patch.object(profile, 'LIMITS', paths), patch.object(
-                        profile, 'POWER_STATE', Path(directory) / 'power.json'), patch.object(
-                        profile, 'ADAPTIVE_TURBO', enabled), patch.object(profile.fan, 'log'):
-                    controller = profile.PowerProfile()
-                    for now in (0, 30, 31):
-                        controller.update(61, 55, now)
-                        self.assertEqual(profile.power_values()[0], 1)
-                    controller.update(61, 55, 61)
-                    self.assertEqual(profile.power_values(), [initial_flag if enabled else 1, 8000000, 10000000])
-                    controller.update(66, 55, 62)
-                    self.assertEqual(profile.power_values(), [1, 6000000, 7000000])
-                    controller.update(61, 61, 63)
-                    self.assertEqual(profile.power_values(), [1, 5000000, 6000000])
-                    profile.restore_power()
-                    self.assertEqual(profile.power_values(), original)
-
     def test_rejected_cap_prevents_enabling_turbo(self):
         with tempfile.TemporaryDirectory() as directory:
             paths = [Path(directory) / str(i) for i in range(3)]
@@ -166,17 +174,6 @@ class QuietProfileChecks(unittest.TestCase):
                     profile.apply_power([0, 8000000, 10000000])
                 write.assert_called_once_with('8000000')
 
-    def test_hot_board_raises_speed_even_with_cool_cpu(self):
-        self.assertEqual(profile.target_for(55, 63), 5000)
-        self.assertEqual(profile.target_for(55, 61), 4200)
-        self.assertEqual(profile.target_for(55, 58), 3500)
-        self.assertEqual(profile.target_for(55, 50), 3000)
-
-    def test_higher_cpu_load_raises_speed(self):
-        self.assertEqual(profile.target_for(72, 50), 3500)
-        self.assertEqual(profile.target_for(76, 50), 4200)
-        self.assertEqual(profile.target_for(79, 50), 5000)
-
     def test_cleanup_only_restores_owned_permanent_control(self):
         for state in [None, {'kind':'timed','restored':False}, {'kind':'permanent','restored':True}]:
             with patch.object(profile.fan, 'load_state', return_value=state), patch.object(profile.fan, 'restore') as restore:
@@ -186,12 +183,15 @@ class QuietProfileChecks(unittest.TestCase):
             profile.restore_active('test cleanup')
             restore.assert_called_once_with('test','test cleanup')
 
-    @patch.object(profile, 'ADAPTIVE', False)
+    @patch.object(profile.fan, 'NO_POWER_LIMIT')
+    @patch.object(profile, 'PowerProfile')
     @patch.object(profile, 'restore_power')
-    def test_missing_sensor_exits_through_restore(self, restore_power):
+    def test_fan_only_sensor_failure(self, restore_power, power, marker):
+        marker.exists.return_value = True
         with patch.object(profile.fan,'check_machine'), patch.object(profile,'restore_active') as restore, patch.object(profile,'notify'), patch.object(profile,'live'), patch.object(profile.fan,'snapshot',side_effect=RuntimeError('sensor missing')), patch.object(profile.signal,'signal'):
             with self.assertRaisesRegex(RuntimeError,'sensor missing'):
                 profile.run()
+            power.assert_not_called()
             self.assertEqual(restore.call_count,2)
             self.assertEqual(restore_power.call_count, 2)
             self.assertEqual(restore.call_args.args,())

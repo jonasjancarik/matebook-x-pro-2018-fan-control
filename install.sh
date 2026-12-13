@@ -40,7 +40,7 @@ if [[ $check_only == yes ]]; then
   exit 0
 fi
 if systemctl is-active --quiet mbxp-fan-quiet.service; then
-  echo "Stop the existing profile with sudo mbxp-fan auto before installing." >&2
+  echo "Stop the existing profile with sudo mbxp-fan factory (auto on older versions) before installing." >&2
   exit 1
 fi
 python3 - <<'PY'
@@ -48,7 +48,7 @@ import json
 from pathlib import Path
 p = Path('/run/mbxp-fan/session.json')
 if p.exists() and not json.loads(p.read_text()).get('restored'):
-    raise SystemExit('An existing fan session needs restoration. Run sudo mbxp-fan auto first.')
+    raise SystemExit('An existing fan session needs restoration. Run sudo mbxp-fan factory (auto on older versions) first.')
 PY
 destination=/usr/local/lib/mbxp-fan
 install -d -m 755 "$destination"
@@ -80,4 +80,4 @@ systemctl daemon-reload
 systemctl enable mbxp-fan-sleep.service
 echo "Installed. No new fan mode was started."
 echo "Read state: sudo mbxp-fan status"
-echo "Enable quiet profile, including boot: sudo mbxp-fan permanent"
+echo "Enable adaptive fan and CPU limits at boot: sudo mbxp-fan adaptive"

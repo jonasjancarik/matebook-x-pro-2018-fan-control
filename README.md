@@ -1,6 +1,6 @@
 # Huawei MateBook X Pro 2018 fan control for Linux
 
-Set a fan speed for a limited time or let a systemd service adjust it as the laptop heats up. Both modes leave CPU settings alone by default. An optional power profile trades peak CPU performance for quieter operation.
+Use `factory` for firmware control, `manual` for a timed fan speed or `adaptive` for a temperature-based curve that starts at boot. Adaptive mode disables Turbo Boost and adjusts CPU power limits by default. Use `adaptive --no-power-limit` to control only the fan.
 
 The tool uses a reverse-engineered RPM mode in the embedded controller (EC). It requires root access to the Linux ACPI debugger. No BIOS flash or extra kernel module is needed.
 
@@ -25,7 +25,7 @@ Review the code before running it as root. Check the model, BIOS, tools, debugge
 sudo ./install.sh --check
 ```
 
-If the check passes, install and read the current state. Installation starts no fan mode. If updating, run `sudo mbxp-fan auto` first to stop any active session. The installer backs up existing scripts under `/usr/local/lib/mbxp-fan/backups/`.
+If the check passes, install and read the current state. Installation starts no fan mode. Before updating, stop the installed controller with `sudo mbxp-fan factory` (use `sudo mbxp-fan auto` on older versions). The installer backs up existing scripts under `/usr/local/lib/mbxp-fan/backups/`.
 
 ```sh
 sudo ./install.sh
@@ -36,67 +36,40 @@ Look for `mode`, `rpm` (measured speed), `target_rpm` (requested speed) and `tem
 
 ## Choose a mode
 
-| Goal | Command | Duration |
-| --- | --- | --- |
-| Check a 3,000 RPM request without changing speed | `sudo mbxp-fan quiet --rpm 3000 --minutes 15 --dry-run` | One check |
-| Request a fixed speed | `sudo mbxp-fan quiet --rpm 3000 --minutes 15` | Up to 15 minutes |
-| Follow the [temperature curve](#temperature-curve) | `sudo mbxp-fan permanent` | Now and on subsequent boots |
-| Inspect the current state or recent events | `sudo mbxp-fan status` or `sudo mbxp-fan logs` | One report |
-| Stop either mode and disable boot startup | `sudo mbxp-fan auto` | Returns control to firmware |
-
-**To stop early**, run `sudo mbxp-fan auto` and check that the resulting mode is `firmware control`. Both modes run independently of your terminal.
-
-### Timed fixed speed
-
-Run the dry run in the table first. If the persistent service is active, stop it with `sudo mbxp-fan auto` before using either timed command.
-
-The allowed range is 3,000–6,000 RPM for 1–120 minutes. The controller refuses to start if the CPU is at least 75°C, any monitored board sensor is at least 60°C or the fan is below 2,800 RPM. A separate systemd timer schedules a backup restoration attempt 15 seconds after the requested duration.
-
-### Temperature curve
-
-When you run `sudo mbxp-fan permanent`, the service may initially report `firmware control; waiting for temperatures to fall`. It waits for 30 consecutive seconds with the CPU average below 72°C, the current board temperature below 62°C and the fan at or above 3,000 RPM. The current CPU temperature must also be below 75°C when it takes over. The same rules apply after a thermal fallback.
-
-For each sensor group the curve uses the higher of two averages. The short average covers three readings. The long average covers up to 30 CPU readings or 10 board readings. Each board reading uses the hottest available SEN or PCH sensor. The highest matching row determines the default target.
-
-| CPU average / board average | Target |
+| Command | Effect |
 | --- | --- |
-| CPU below 72°C **and** board below 58°C | 3,000 RPM |
-| CPU at least 72°C **or** board at least 58°C | 3,500 RPM |
-| CPU at least 76°C **or** board at least 61°C | 4,200 RPM |
-| CPU at least 79°C **or** board at least 63°C | 5,000 RPM |
+| `sudo mbxp-fan factory` | Stop manual or adaptive control, restore saved CPU settings and disable startup at boot |
+| `sudo mbxp-fan manual --rpm 3000 --minutes 15` | Request a fixed speed until the timer expires or a safety check trips |
+| `sudo mbxp-fan adaptive` | Enable the temperature curve and CPU limits now and at boot |
+| `sudo mbxp-fan adaptive --no-power-limit` | Enable the same fan curve without managing CPU power limits or Turbo Boost |
+| `sudo mbxp-fan status` | Show the mode, fan speed, target and temperatures |
+| `sudo mbxp-fan logs` | Show recent controller events |
 
-The service raises speed as soon as the curve calls for it. After 20 seconds of lower requests it reduces the target by up to 250 RPM, then repeats every 12 seconds while demand stays lower. A current board reading of 63°C or higher immediately requests 5,000 RPM on the default curve.
+**To stop early**, run `sudo mbxp-fan factory` and check for `"mode": "factory"`. Both software modes run independently of your terminal.
 
-### Optional adaptive CPU power limits
+### Upgrading from earlier releases
 
-Enable this only if you want to trade peak performance for lower fan speeds. It disables Turbo Boost by default and caps the persistent service's requests at 3,500 RPM. Measured RPM can overshoot and firmware can still run the fan faster. **CPU limits apply even while the service waits for firmware to cool the machine.**
+`factory` replaces `auto`, which still works as a recovery alias. Replace `quiet` with `manual` and `permanent` with `adaptive` in scripts. Status now reports `adaptive_profile` instead of `quiet_profile`. The systemd unit remains `mbxp-fan-quiet.service`.
 
-On the tested Intel machine, run `sudo systemctl edit mbxp-fan-quiet.service` and add the following override.
+Adaptive mode uses the former balanced profile. The old 8/6/5 W profile and experimental Turbo option are retired. The service ignores `MBXP_BALANCED`, `MBXP_ADAPTIVE_POWER` and `MBXP_ADAPTIVE_TURBO` in existing overrides. If you previously used fan control alone, select `adaptive --no-power-limit` after installing.
 
-```ini
-[Service]
-Environment=MBXP_ADAPTIVE_POWER=1
+### Manual mode
+
+Stop adaptive mode with `sudo mbxp-fan factory` before using manual mode. Check the request without changing speed first.
+
+```sh
+sudo mbxp-fan manual --rpm 3000 --minutes 15 --dry-run
 ```
 
-To allow Turbo Boost at the 8/10 W tier, add `Environment=MBXP_ADAPTIVE_TURBO=1` under the same `[Service]` heading. This option requires adaptive power and leaves Turbo disabled if it was already disabled before the service started. At the 5/6 W and 6/7 W tiers the controller always disables Turbo. Check `quiet_profile.turbo_allowed` in `sudo mbxp-fan status` for the current permission. Actual CPU frequency depends on load and available power.
+The allowed range is 3,000–6,000 RPM for 1–120 minutes. Defaults are 3,000 RPM and 15 minutes. The controller refuses to start if the CPU is at least 75°C, any monitored board sensor is at least 60°C or the fan is below 2,800 RPM. A separate systemd timer schedules a backup restoration attempt 15 seconds after the requested duration.
 
-If the service is running, apply the change with `sudo systemctl restart mbxp-fan-quiet.service`. Otherwise, enable it with `sudo mbxp-fan permanent`.
+### Adaptive mode
 
-The service starts at 5/6 W. It uses the higher of current and averaged CPU temperatures and the current board reading. The lowest applicable limits win.
+The service waits for 30 consecutive seconds with the CPU average below 72°C, the current board temperature below 62°C and the fan at or above 3,000 RPM. The current CPU temperature must also be below 75°C when it takes over. The same rules apply after thermal fallback. Check `phase` in the status output to see whether firmware still controls the fan.
 
-| Temperature | Long / short CPU package limits |
-| --- | --- |
-| CPU ≥72°C or board ≥61°C | 5 / 6 W |
-| CPU ≥66°C or board ≥58°C | 6 / 7 W |
-| Cooler readings | 8 / 10 W |
+**CPU limits apply even while waiting for firmware cooling.** The controller starts at 6/7 W with Turbo disabled. It lowers limits immediately and raises them one step after 30 seconds of cooler readings. Existing lower caps are respected. This requires writable Intel P-state and RAPL controls. To leave CPU settings alone, run `sudo mbxp-fan adaptive --no-power-limit`. The choice persists across restarts via `/etc/mbxp-fan/no-power-limit`. Run `sudo mbxp-fan adaptive` to switch limits back on. Changing this choice restarts the service and repeats the startup checks. Check `adaptive_profile.power_limits_enabled` once sampling starts.
 
-Limits fall immediately and rise one step after 30 seconds of cooler readings. Existing lower caps are respected. Neither mode adjusts voltage.
-
-To switch back, run `sudo mbxp-fan auto` to stop the service and restore saved CPU settings. Remove the `MBXP_ADAPTIVE_POWER` and any `MBXP_ADAPTIVE_TURBO` lines with `sudo systemctl edit mbxp-fan-quiet.service` before enabling the service again.
-
-### Balanced profile
-
-For the persistent service, add `Environment=MBXP_BALANCED=1` under `[Service]` with `sudo systemctl edit mbxp-fan-quiet.service`. Restart the service to apply it. This setting takes precedence over both adaptive options, keeps Turbo off and allows higher cooling speeds. Timed sessions are unchanged.
+### Temperature curve
 
 | CPU / board temperature | Long / short CPU limits | Fan target |
 | --- | --- | --- |
@@ -106,7 +79,9 @@ For the persistent service, add `Environment=MBXP_BALANCED=1` under `[Service]` 
 | CPU ≥72°C or board ≥61°C | 6 / 7 W | 4,200 RPM |
 | CPU ≥79°C or board ≥63°C | 6 / 7 W | 5,000 RPM |
 
-Read each column using the highest applicable row. Power limits use the current board reading and the higher of current and averaged CPU temperatures. Fan targets use the filtered temperatures described above, with an immediate increase at 63°C board temperature. The existing safety cutoffs take priority. The service starts at 6/7 W and requests at least 3,000 RPM on takeover before gradually slowing an already spinning fan. Check `quiet_profile.power_profile` in `sudo mbxp-fan status`. Set `MBXP_BALANCED=0` and restart to return to the previous profile.
+Use the highest matching row for each column. Power limits use the current board reading and the higher of current and averaged CPU temperatures. For fan speed the service takes the higher of two averages per sensor group. The short average covers three readings. The long average covers up to 30 CPU readings or 10 board readings. Each board reading uses the hottest available SEN or PCH sensor.
+
+The fan starts at a target of at least 3,000 RPM. Speed increases take effect immediately, including a 5,000 RPM request at a current board reading of 63°C. After 20 seconds of lower requests the controller reduces the target by up to 250 RPM, then repeats every 12 seconds while demand stays lower. The same safety cutoffs apply with or without CPU limits.
 
 ## Safety and recovery
 
@@ -116,9 +91,9 @@ Both modes also check the measured RPM independently of the EC target. After eig
 
 Installation enables `mbxp-fan-sleep.service`. Before systemd sleep, it stops an active profile and ends any timed session so firmware can take over. On wake it starts the previously active persistent profile with fresh sensor history and the usual 30-second startup checks. Timed sessions stay stopped. The hook cannot guarantee restoration if the EC fails or sleep bypasses systemd. Disable the hook with `sudo systemctl disable mbxp-fan-sleep.service` before uninstalling its files.
 
-Systemd monitors the persistent service with a 20-second watchdog. After termination, `ExecStopPost` attempts restoration. Systemd retries failed starts after 30 seconds. Stop the service with `sudo mbxp-fan auto` before using another ACPI debugger.
+Systemd monitors the persistent service with a 20-second watchdog. After termination, `ExecStopPost` attempts restoration. Systemd retries failed starts after 30 seconds. Stop the service with `sudo mbxp-fan factory` before using another ACPI debugger.
 
-Before removing any files, run `sudo mbxp-fan auto` and confirm firmware control. This leaves the installed files and backups in place under `/usr/local/bin/mbxp-fan`, `/usr/local/lib/mbxp-fan/` and `/etc/systemd/system/mbxp-fan-quiet.service`.
+Before removing any files, run `sudo mbxp-fan factory` and confirm firmware control. This leaves the installed files and backups in place under `/usr/local/bin/mbxp-fan`, `/usr/local/lib/mbxp-fan/` and `/etc/systemd/system/mbxp-fan-quiet.service`.
 
 ## Test results and limits
 
@@ -142,7 +117,7 @@ On the same MACH-WX9 with Turbo Boost off and 8/10 W package limits, a temporary
 | 2,800 | 2,812 | 2,736–2,822 |
 | 2,700 | 2,724 | 2,715–2,729 |
 
-The fan was already spinning. This short descending test establishes neither the minimum speed for starting the fan nor a sustained cooling limit. The regular minimum remains 3,000 RPM. The experiment restored firmware control and CPU settings before the original adaptive profile restarted.
+The fan was already spinning. This short descending test establishes neither the minimum speed for starting the fan nor a sustained cooling limit. Manual mode retains its 3,000 RPM minimum. The experiment restored firmware control and CPU settings before the original adaptive profile restarted.
 
 ### 30-minute follow-up at 2,700 RPM
 
