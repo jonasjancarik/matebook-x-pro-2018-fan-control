@@ -1,0 +1,13 @@
+[Unit]
+Description=Return MateBook cooling to firmware during sleep
+Before=sleep.target
+StopWhenUnneeded=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /usr/local/lib/mbxp-fan/mbxp_fan.py _sleep
+ExecStop=/usr/bin/python3 /usr/local/lib/mbxp-fan/mbxp_fan.py _resume
+
+[Install]
+WantedBy=sleep.target

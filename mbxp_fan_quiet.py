@@ -125,25 +125,29 @@ def target_for(cpu, board):
 
 
 class TargetDelay:
-    """Require a persistent request before changing speed."""
+    """Raise promptly, then ease down after sustained cooling."""
     def __init__(self):
-        self.candidate = None
-        self.since = None
+        self.next_drop = None
 
-    def select(self, desired, current, now, urgent=False):
-        if desired == current:
-            self.candidate = self.since = None
+    def select(self, desired, current, now):
+        if desired >= current:
+            self.next_drop = None
+            return desired
+        if self.next_drop is None:
+            self.next_drop = now + 20
+        if now < self.next_drop:
             return current
-        if urgent and desired > current:
-            self.candidate = self.since = None
-            return desired
-        if desired != self.candidate:
-            self.candidate, self.since = desired, now
-        delay = 10 if desired > current else 20
-        if now - self.since >= delay:
-            self.candidate = self.since = None
-            return desired
-        return current
+        self.next_drop = now + 12
+        return max(desired, current - 250)
+
+
+def curve_target(history, board_history):
+    # Keep the long averages as a floor while reacting to recent heat.
+    def filtered(samples):
+        return max(statistics.mean(samples), statistics.mean(list(samples)[-3:]))
+    if board_history[-1] >= 63:
+        return 5000
+    return target_for(filtered(history), filtered(board_history))
 
 
 @fan.acpi_debugger.persistent()
@@ -180,7 +184,9 @@ def run():
             if power:
                 data['package_limits_w'] = power.update(max(cpu, filtered_cpu), board, time.monotonic())
             # Check thermal limits before any potentially blocking diagnostic I/O.
-            why = fan.unsafe(data) if session else None
+            why = None
+            if session:
+                why = fan.unsafe(data) or speed.check(target, data['rpm'], time.monotonic())
             if tick % 5 == 0 and not why:
                 flags = fan.read(0x03e8)
                 actual_target = fan.word(0x052c)
@@ -204,14 +210,10 @@ def run():
                     target_delay = TargetDelay()
                     live('firmware control; waiting for temperatures to fall', data)
                 else:
-                    desired = target_for(filtered_cpu, filtered_board)
-                    if board >= 63:
-                        desired = 5000
+                    desired = curve_target(history, board_history)
                     if power:
                         desired = min(desired, 3500)
-                    selected = target_delay.select(
-                        desired, target, time.monotonic(),
-                        urgent=filtered_cpu >= 78 or board >= 63)
+                    selected = target_delay.select(desired, target, time.monotonic())
                     if selected != target:
                         flags = fan.set_target(selected)
                         checked = time.time()
@@ -237,7 +239,8 @@ def run():
                     if baseline != 0x80:
                         raise RuntimeError('Unexpected initial control mode: ' + hex(baseline))
                     session = uuid.uuid4().hex[:12]
-                    target = target_for(filtered_cpu, filtered_board)
+                    speed = fan.SpeedCheck()
+                    target = curve_target(history, board_history)
                     if power:
                         target = min(target, 3500)
                     state = {'id': session, 'kind': 'permanent', 'flags': baseline, 'manual_hi': fan.read(0x052e), 'manual_lo': fan.read(0x052f), 'rpm': target, 'unit': UNIT, 'timer': UNIT + '-no-expiry', 'restored': False}

@@ -118,6 +118,25 @@ def unsafe(data, starting=False):
     return None
 
 
+class SpeedCheck:
+    """Allow spin-up, then require the tachometer to follow the request."""
+    def __init__(self):
+        self.target = None
+        self.misses = 0
+
+    def check(self, target, rpm, now):
+        if target != self.target:
+            self.target = target
+            self.ready = now + 8
+            self.misses = 0
+        if now < self.ready or abs(rpm - target) <= 400:
+            self.misses = 0
+        else:
+            self.misses += 1
+        if self.misses >= 3:
+            return f'Measured speed {rpm} RPM did not follow {target} RPM'
+
+
 def load_state():
     return json.loads(STATE.read_text()) if STATE.exists() else None
 
@@ -191,9 +210,10 @@ def run_session(session):
         set_target(state['rpm'])
         log('quiet-started', target_rpm=state['rpm'], minutes=state['minutes'], **data)
         tick = 0
+        speed = SpeedCheck()
         while time.time() < state['deadline']:
             data = snapshot()
-            why = unsafe(data)
+            why = unsafe(data) or speed.check(state['rpm'], data['rpm'], time.monotonic())
             if why:
                 reason = 'safety fallback: ' + why
                 log('safety-fallback', reason=reason, **data)
@@ -243,7 +263,29 @@ def quiet(args):
         print('Quiet mode started: %d RPM for up to %d minutes. Thermal protection may restore firmware control earlier.' % (args.rpm, args.minutes))
 
 
+RESUME = ROOT / 'resume-profile'
+PROFILE = 'mbxp-fan-quiet.service'
+
+
+def prepare_sleep():
+    RESUME.unlink(missing_ok=True)
+    if subprocess.run(['systemctl', 'is-active', '--quiet', PROFILE]).returncode == 0:
+        command(['systemctl', 'stop', PROFILE])
+        RESUME.touch()
+    state = load_state()
+    if state and not state.get('restored'):
+        command(['systemctl', 'stop', state['unit']])
+        restore(state['id'], 'system sleep')
+
+
+def resume():
+    if RESUME.exists():
+        RESUME.unlink()
+        command(['systemctl', '--no-block', 'start', PROFILE])
+
+
 def automatic():
+    RESUME.unlink(missing_ok=True)
     if Path('/etc/systemd/system/mbxp-fan-quiet.service').exists():
         command(['systemctl', 'disable', '--now', 'mbxp-fan-quiet.service'], stdout=subprocess.DEVNULL)
     state = load_state()
@@ -285,6 +327,8 @@ def status():
 def main():
     parser = argparse.ArgumentParser(description='Timed or persistent quiet fan control for the MateBook X Pro.')
     sub = parser.add_subparsers(dest='action', required=True)
+    sub.add_parser('_sleep')
+    sub.add_parser('_resume')
     sub.add_parser('status')
     sub.add_parser('auto')
     sub.add_parser('logs')
@@ -298,7 +342,9 @@ def main():
         p.add_argument('--session', required=True)
     args = parser.parse_args()
     check_machine()
-    if args.action == 'quiet': quiet(args)
+    if args.action == '_sleep': prepare_sleep()
+    elif args.action == '_resume': resume()
+    elif args.action == 'quiet': quiet(args)
     elif args.action == 'auto': automatic()
     elif args.action == 'permanent':
         if subprocess.run(['systemctl', 'is-active', '--quiet', 'mbxp-fan-quiet.service']).returncode != 0:

@@ -56,7 +56,7 @@ The allowed range is 3,000–6,000 RPM for 1–120 minutes. The controller refus
 
 When you run `sudo mbxp-fan permanent`, the service may initially report `firmware control; waiting for temperatures to fall`. It waits for 30 consecutive seconds with the CPU average below 72°C, the current board temperature below 62°C and the fan at or above 3,000 RPM. The current CPU temperature must also be below 75°C when it takes over. The same rules apply after a thermal fallback.
 
-The service averages up to 30 CPU readings and 10 board readings. Each board reading uses the hottest available SEN or PCH sensor. The highest matching row determines the default target.
+For each sensor group the curve uses the higher of two averages. The short average covers three readings. The long average covers up to 30 CPU readings or 10 board readings. Each board reading uses the hottest available SEN or PCH sensor. The highest matching row determines the default target.
 
 | CPU average / board average | Target |
 | --- | --- |
@@ -65,7 +65,7 @@ The service averages up to 30 CPU readings and 10 board readings. Each board rea
 | CPU at least 76°C **or** board at least 61°C | 4,200 RPM |
 | CPU at least 79°C **or** board at least 63°C | 5,000 RPM |
 
-The service waits 10 seconds before increasing speed and 20 seconds before decreasing it. A CPU average of 78°C or higher bypasses the increase delay. A current board reading of 63°C or higher immediately requests 5,000 RPM on the default curve.
+The service raises speed as soon as the curve calls for it. After 20 seconds of lower requests it reduces the target by up to 250 RPM, then repeats every 12 seconds while demand stays lower. A current board reading of 63°C or higher immediately requests 5,000 RPM on the default curve.
 
 ### Optional adaptive CPU power limits
 
@@ -96,6 +96,10 @@ To switch back, run `sudo mbxp-fan auto` to stop the service and restore saved C
 
 Both modes attempt to return control to firmware if the CPU reaches 80°C, a monitored board sensor reaches 65°C, fan speed drops below 2,400 RPM, required sensor data fails or the EC unexpectedly changes mode or target. A timed session ends here. The persistent service can resume after cooling.
 
+Both modes also check the measured RPM independently of the EC target. After eight seconds to settle on a new target, three consecutive readings more than 400 RPM off target trigger firmware fallback. These are conservative starting values for testing. The 2,400 RPM cutoff applies immediately.
+
+Installation enables `mbxp-fan-sleep.service`. Before systemd sleep, it stops an active profile and ends any timed session so firmware can take over. On wake it starts the previously active persistent profile with fresh sensor history and the usual 30-second startup checks. Timed sessions stay stopped. The hook cannot guarantee restoration if the EC fails or sleep bypasses systemd. Disable the hook with `sudo systemctl disable mbxp-fan-sleep.service` before uninstalling its files.
+
 Systemd monitors the persistent service with a 20-second watchdog. After termination, `ExecStopPost` attempts restoration. Systemd retries failed starts after 30 seconds. Stop the service with `sudo mbxp-fan auto` before using another ACPI debugger.
 
 Before removing any files, run `sudo mbxp-fan auto` and confirm firmware control. This leaves the installed files and backups in place under `/usr/local/bin/mbxp-fan`, `/usr/local/lib/mbxp-fan/` and `/etc/systemd/system/mbxp-fan-quiet.service`.
@@ -109,6 +113,26 @@ Codex reverse engineered the firmware, implemented the tool and ran remote hardw
 - **Recovery.** Timed expiry and forced termination restored firmware control. Suspending the controller with `SIGSTOP` triggered the watchdog, restored firmware control and restarted the service. Some checks used a temporary CPU performance cap.
 - **Persistent service.** The service accepted a 3,500 RPM target. Systemd confirmed that `auto` disabled boot startup and `permanent` enabled it again. A reboot after installation was not tested.
 - **ACPI reads.** On kernel `6.8.0-155-generic`, all 1,000 read requests succeeded. The slowest took 2.24 seconds including retries. All 12 status calls during the six-minute run succeeded.
+
+### Lower-speed experiment on December 13, 2026
+
+On the same MACH-WX9 with Turbo Boost off and 8/10 W package limits, a temporary controller requested each target for 25 samples about one second apart. The table summarizes the last 15 readings at each step.
+
+| Requested RPM | Mean RPM | Measured range |
+| --- | --- | --- |
+| 3,000 | 3,012 | 3,011–3,015 |
+| 2,800 | 2,812 | 2,736–2,822 |
+| 2,700 | 2,724 | 2,715–2,729 |
+
+The fan was already spinning. This short descending test establishes neither the minimum speed for starting the fan nor a sustained cooling limit. The regular minimum remains 3,000 RPM. The experiment restored firmware control and CPU settings before the original adaptive profile restarted.
+
+### 30-minute follow-up at 2,700 RPM
+
+On December 13, a temporary systemd service used the updated controller with a fixed 2,700 RPM target and adaptive CPU limits during normal server use. It kept the 2,400 RPM cutoff and added early stops at 75°C CPU or 60°C board temperature. The trial completed without a fallback.
+
+Across 1,756 samples, CPU temperature averaged 60.8°C and peaked at 65°C. The hottest board reading reached 58.05°C. The Intel RAPL package energy counter showed an average of 6.58 W. The long-term CPU limit was 6 W for 1,307 samples and 8 W for the rest.
+
+After the first 10 seconds, speed averaged 2,697 RPM and ranged from 2,557 to 2,852 RPM. During the initial slowdown it dipped to 2,542 RPM. The regular adaptive service resumed with a 3,000 RPM target. These results apply to a spinning fan under this workload with CPU limits enabled.
 
 High load, suspend/resume and long-term stability need further testing. Acoustic noise levels haven't been measured.
 
@@ -157,6 +181,7 @@ Each new session sends a read-only `evaluate \_REV` request and waits for the co
 
 ## References
 
+- [MateFan firmware research](https://github.com/shockwave-coder/matefan/blob/main/docs/discovery.md) on the 2024 MateBook 14 inspired the range check. The MACH-WX9 BIOS 1.37 HWMI dispatcher includes GFNS for reading speed but lacks the SFND command used there to set it.
 - [BIOS archive used for offline analysis](https://github.com/hboyd2003/Matebook-X-Pro-2018)
 - [8051 disassembler used during analysis](https://github.com/OlekMazur/disasm51)
 - [NBFC-Linux firmware-analysis guidance](https://nbfc-linux.github.io/creating-config/)

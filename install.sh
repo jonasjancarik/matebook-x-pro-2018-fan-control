@@ -34,7 +34,7 @@ for name in ('mbxp_fan.py', 'mbxp_fan_quiet.py', 'acpi_debugger.py', 'test_profi
     path = Path(sys.argv[1]) / name
     compile(path.read_text(), str(path), 'exec')
 PY
-systemd-analyze verify "$source_dir/mbxp-fan-quiet.service"
+systemd-analyze verify "$source_dir/mbxp-fan-quiet.service" "$source_dir/mbxp-fan-sleep.service"
 if [[ $check_only == yes ]]; then
   echo "Hardware, tools, Python syntax and service definition passed preflight. No fan settings changed."
   exit 0
@@ -75,7 +75,9 @@ approval = {'model': Path('/sys/class/dmi/id/product_name').read_text().strip(),
 Path('/etc/mbxp-fan/untested-hardware.json').write_text(json.dumps(approval) + '\n')
 PY
 fi
+install -m 644 "$source_dir/mbxp-fan-sleep.service" /etc/systemd/system/mbxp-fan-sleep.service
 systemctl daemon-reload
+systemctl enable mbxp-fan-sleep.service
 echo "Installed. No new fan mode was started."
 echo "Read state: sudo mbxp-fan status"
 echo "Enable quiet profile, including boot: sudo mbxp-fan permanent"
